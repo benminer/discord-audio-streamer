@@ -149,6 +149,7 @@ type GuildPlayer struct {
 	voiceRecoveryJoin         func(channelID string) (*discordgo.VoiceConnection, error)
 	voiceRecoveryDisconnect   func(*discordgo.VoiceConnection) error
 	voiceRecoveryMessage      func(string)
+	streamResolver            func(context.Context, youtube.VideoResponse) (*youtube.YoutubeStream, error)
 	Loader                    *audio.Loader
 	Player                    *audio.Player
 	LastActivityAt            time.Time
@@ -205,21 +206,22 @@ type GuildQueueItemInteraction struct {
 }
 
 type GuildQueueItem struct {
-	RecoveryOffset time.Duration // preserved only on the interrupted item
-	Video          youtube.VideoResponse
-	Stream         *youtube.YoutubeStream
-	streamReady    chan struct{} // closed by handleAdd when Stream is set; replaces the busy-poll
-	LoadResult     *audio.LoadResult
-	ProbedDuration time.Duration
-	AddedAt        time.Time
-	Interaction    *GuildQueueItemInteraction
-	LoadAttempts   int
-	MaxAttempts    int
-	Context        context.Context         // Sentry context for tracing
-	Commentary     string                  // AI-generated commentary for this song
-	IsRadioPick    bool                    // Whether this song was auto-queued by radio mode
-	FallbackVideos []youtube.VideoResponse // Alternate candidates to try if primary is age-restricted (search results only)
-	DeezerMeta     *deezer.TrackMeta       // Deezer enrichment metadata (BPM, genre, album art, etc.)
+	streamResolveOnce sync.Once
+	RecoveryOffset    time.Duration // preserved only on the interrupted item
+	Video             youtube.VideoResponse
+	Stream            *youtube.YoutubeStream
+	streamReady       chan struct{} // closed by handleAdd when Stream is set; replaces the busy-poll
+	LoadResult        *audio.LoadResult
+	ProbedDuration    time.Duration
+	AddedAt           time.Time
+	Interaction       *GuildQueueItemInteraction
+	LoadAttempts      int
+	MaxAttempts       int
+	Context           context.Context         // Sentry context for tracing
+	Commentary        string                  // AI-generated commentary for this song
+	IsRadioPick       bool                    // Whether this song was auto-queued by radio mode
+	FallbackVideos    []youtube.VideoResponse // Alternate candidates to try if primary is age-restricted (search results only)
+	DeezerMeta        *deezer.TrackMeta       // Deezer enrichment metadata (BPM, genre, album art, etc.)
 }
 
 type GuildQueue struct {
@@ -525,6 +527,7 @@ func (p *GuildPlayer) loadNext() {
 	}
 	next := p.GetNext()
 	if next != nil {
+		p.ensureStreamResolution(next)
 		log.Tracef("loading next song: %s", next.Video.Title)
 
 		if !next.WaitForStreamURL() {
@@ -554,6 +557,7 @@ func (p *GuildPlayer) playNext() {
 	}
 	next := p.GetNext()
 	if next != nil {
+		p.ensureStreamResolution(next)
 		log.Tracef("next up: %s", next.Video.Title)
 
 		// Get context from queue item
@@ -650,9 +654,36 @@ func (p *GuildPlayer) play(ctx context.Context, data *audio.LoadResult) {
 	}
 }
 
+func (p *GuildPlayer) ensureStreamResolution(item *GuildQueueItem) {
+	if item == nil || item.streamReady == nil {
+		return
+	}
+	select {
+	case <-item.streamReady:
+		return
+	default:
+	}
+	item.streamResolveOnce.Do(func() { go p.resolveStream(item) })
+}
+
+func (p *GuildPlayer) getVideoStream(ctx context.Context, video youtube.VideoResponse) (*youtube.YoutubeStream, error) {
+	if p.streamResolver != nil {
+		return p.streamResolver(ctx, video)
+	}
+	return youtube.GetVideoStream(ctx, video)
+}
+
 func (p *GuildPlayer) handleAdd(event QueueEvent) {
-	epoch := p.playbackEpoch.Load()
-	log.Tracef("song added: %+v", event.Item.Video.Title)
+	// Resolve the head and one successor eagerly; later items are started when
+	// they become the head, so bulk playlists cannot monopolize extractors.
+	if index := p.getIndexForItem(event.Item); index >= 0 && index <= 1 {
+		p.ensureStreamResolution(event.Item)
+	}
+}
+
+func (p *GuildPlayer) resolveStream(item *GuildQueueItem) {
+	event := QueueEvent{Type: EventAdd, Item: item}
+	log.Tracef("resolving stream for: %s", event.Item.Video.Title)
 
 	// Get context from queue item (isolated per-command)
 	ctx := event.Item.Context
@@ -673,7 +704,20 @@ func (p *GuildPlayer) handleAdd(event QueueEvent) {
 		},
 	})
 
-	stream, err := youtube.GetVideoStream(ctx, event.Item.Video)
+	resolve := func(video youtube.VideoResponse) (*youtube.YoutubeStream, error) {
+		return resolveStreamWhileQueued(ctx, func() bool {
+			return p.getIndexForItem(event.Item) >= 0
+		}, func(ctx context.Context) (*youtube.YoutubeStream, error) {
+			return p.getVideoStream(ctx, video)
+		})
+	}
+	stream, err := resolve(event.Item.Video)
+	if errors.Is(err, context.Canceled) {
+		if event.Item.streamReady != nil {
+			close(event.Item.streamReady)
+		}
+		return
+	}
 	if err != nil {
 		if errors.Is(err, youtube.ErrAgeRestricted) {
 			// Try fallback search results before giving up (search-result path only;
@@ -681,7 +725,13 @@ func (p *GuildPlayer) handleAdd(event QueueEvent) {
 			for i, fallback := range event.Item.FallbackVideos {
 				log.Infof("Primary video age-restricted, trying fallback %d/%d: %s (%s)",
 					i+1, len(event.Item.FallbackVideos), fallback.Title, fallback.VideoID)
-				fallbackStream, fallbackErr := youtube.GetVideoStream(ctx, fallback)
+				fallbackStream, fallbackErr := resolve(fallback)
+				if errors.Is(fallbackErr, context.Canceled) {
+					if event.Item.streamReady != nil {
+						close(event.Item.streamReady)
+					}
+					return
+				}
 				if fallbackErr == nil {
 					// Fallback worked — swap in the new video silently and continue
 					log.Infof("Fallback succeeded: %s (%s)", fallback.Title, fallback.VideoID)
@@ -747,9 +797,10 @@ streamReady:
 
 	p.playbackEventsMu.Lock()
 	defer p.playbackEventsMu.Unlock()
-	if p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch || p.getIndexForItem(event.Item) < 0 {
+	if p.playbackRecovering.Load() || p.getIndexForItem(event.Item) < 0 {
 		return
 	}
+	epoch := p.playbackEpoch.Load()
 
 	p.VoiceChannelMutex.RLock()
 	vc := p.VoiceConnection
