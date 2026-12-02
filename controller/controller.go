@@ -5,6 +5,7 @@ import (
 	"beatbot/config"
 	"beatbot/database"
 	"beatbot/deezer"
+	"beatbot/diagnostics"
 	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
@@ -2811,6 +2812,8 @@ func (p *GuildPlayer) runVoiceRecovery(ctx context.Context) {
 	maxAttempts := p.maxReconnectAttempts
 	p.voiceLifecycleMu.Unlock()
 	log.Infof("Voice reconnection attempt %d/%d for guild %s", attempt, maxAttempts, p.GuildID)
+	guildNumber, _ := strconv.ParseUint(p.GuildID, 10, 64)
+	diagnostics.RecordAsync(diagnostics.RecoveryAttempt, attempt, guildNumber)
 
 	// This hook gives lifecycle tests a deterministic point between admission
 	// and the destructive phase. It is nil in production.
@@ -2863,6 +2866,8 @@ func (p *GuildPlayer) runVoiceRecovery(ctx context.Context) {
 		if !p.commitVoiceRecovery(ctx, vc, savedItem) {
 			p.disconnectVoice(vc)
 			p.handleVoiceRecoveryFailure(ctx)
+		} else {
+			diagnostics.RecordAsync(diagnostics.RecoverySucceeded, attempt, guildNumber)
 		}
 		return
 	}
@@ -3067,6 +3072,8 @@ func (p *GuildPlayer) handleVoiceRecoveryFailure(ctx context.Context) {
 	p.clearNowPlayingCard() // state snapshot only; HTTP is asynchronous
 	p.voiceLifecycleMu.Unlock()
 
+	guildNumber, _ := strconv.ParseUint(p.GuildID, 10, 64)
+	diagnostics.RecordAsync(diagnostics.RecoveryFailed, 0, guildNumber)
 	log.Errorf("Voice connection recovery failed for guild %s, stopping playback", p.GuildID)
 	p.disconnectVoice(vc)
 

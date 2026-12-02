@@ -21,6 +21,7 @@ import (
 	appConfig "beatbot/config"
 	"beatbot/controller"
 	"beatbot/database"
+	"beatbot/diagnostics"
 	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/handlers"
@@ -36,6 +37,7 @@ var indexHTML []byte
 var stylesCSS []byte
 
 func main() {
+	diagnostics.Default = diagnostics.New("/app/data")
 	log.SetFormatter(&nested.Formatter{
 		HideKeys:     true,
 		TrimMessages: true,
