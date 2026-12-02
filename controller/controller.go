@@ -1117,7 +1117,7 @@ func (p *GuildPlayer) listenForLoadEvents() {
 							errStr = (*err).Error()
 						}
 
-						log.Tracef("[loaderror] queueItem: %+v", queueItem)
+						log.Tracef("[loaderror] queue item present: %t", queueItem != nil)
 
 						if queueItem != nil {
 							if queueItem.RecoveryOffset > 0 && !strings.Contains(errStr, "403 Forbidden") {
