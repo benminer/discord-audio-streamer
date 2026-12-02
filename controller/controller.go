@@ -152,7 +152,8 @@ type GuildPlayer struct {
 	Player                    *audio.Player
 	LastActivityAt            time.Time
 	LastTextChannelID         string
-	lastTextChannelMu         sync.RWMutex // protects LastTextChannelID
+	lastTextChannelMu         sync.RWMutex                   // protects LastTextChannelID
+	updateMessage             func(*discord.FollowUpRequest) // test seam for handleAdd followups
 	idleCheckStop             chan struct{}
 	queueListenerStop         chan struct{}
 	playbackListenerStop      chan struct{}
@@ -716,13 +717,18 @@ func (p *GuildPlayer) handleAdd(event QueueEvent) {
 		log.Errorf("Error getting video stream: %s", err)
 		sentryhelper.CaptureException(ctx, err)
 		if event.Item.Interaction != nil {
-			go discord.UpdateMessage(&discord.FollowUpRequest{
+			request := &discord.FollowUpRequest{
 				Token:   event.Item.Interaction.InteractionToken,
 				AppID:   event.Item.Interaction.AppID,
 				UserID:  event.Item.Interaction.UserID,
-				Content: fmt.Sprintf("❌ Can't play **%s**: %s", event.Item.Video.Title, err.Error()),
+				Content: fmt.Sprintf("❌ Can't play **%s** right now. Please try again later.", event.Item.Video.Title),
 				Flags:   64,
-			})
+			}
+			update := p.updateMessage
+			if update == nil {
+				update = discord.UpdateMessage
+			}
+			go update(request)
 		}
 		if event.Item.streamReady != nil {
 			close(event.Item.streamReady)
@@ -1077,10 +1083,6 @@ func (p *GuildPlayer) listenForLoadEvents() {
 									msg = "❌ Permanently removed **" + queueItem.Video.Title + "** after " +
 										strconv.Itoa(queueItem.MaxAttempts) + " failed attempts\n" +
 										"It may be too long, try something shorter :)"
-								} else if errStr != "" {
-									msg = "❌ Permanently removed **" + queueItem.Video.Title + "** after " +
-										strconv.Itoa(queueItem.MaxAttempts) + " failed attempts\n" +
-										"Error: " + errStr
 								} else {
 									msg = "❌ Permanently removed **" + queueItem.Video.Title + "** after " +
 										strconv.Itoa(queueItem.MaxAttempts) + " failed attempts"
@@ -1111,10 +1113,6 @@ func (p *GuildPlayer) listenForLoadEvents() {
 										msg = "⚠️ Timeout loading **" + queueItem.Video.Title + "** (attempt " +
 											strconv.Itoa(queueItem.LoadAttempts) + "/" + strconv.Itoa(queueItem.MaxAttempts) +
 											"), retrying..."
-									} else if errStr != "" {
-										msg = "⚠️ Error loading **" + queueItem.Video.Title + "** (attempt " +
-											strconv.Itoa(queueItem.LoadAttempts) + "/" + strconv.Itoa(queueItem.MaxAttempts) +
-											"), retrying...\nError: " + errStr
 									} else {
 										msg = "⚠️ Error loading **" + queueItem.Video.Title + "** (attempt " +
 											strconv.Itoa(queueItem.LoadAttempts) + "/" + strconv.Itoa(queueItem.MaxAttempts) +
@@ -1435,10 +1433,8 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 						err := event.Error
 
 						// parse the error, if any
-						var errStr string
 						if err != nil && *err != nil {
 							log.Errorf("Error playing stream: %v", *err)
-							errStr = (*err).Error()
 						}
 
 						if queueItem == nil {
@@ -1449,12 +1445,7 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 
 						// if we found a queue item, send a followup to the user notifying them of the error
 						if queueItem != nil && queueItem.Interaction != nil {
-							var msg string
-							if errStr != "" {
-								msg = "Something went wrong while playing " + queueItem.Video.Title + "\nError: " + errStr
-							} else {
-								msg = "Something went wrong while playing " + queueItem.Video.Title
-							}
+							msg := "Something went wrong while playing " + queueItem.Video.Title
 
 							go discord.UpdateMessage(&discord.FollowUpRequest{
 								Token:   queueItem.Interaction.InteractionToken,

@@ -23,6 +23,27 @@ import (
 // TODO: I should probably just load in the members info on interaction
 // and cache it temporarily
 // could use this to assure permissions, etc.
+func youtubeVideoLookupFailureMessage() string {
+	return "Couldn't fetch that video's details. It may be unavailable; please try again shortly."
+}
+
+func (manager *Manager) lookupYouTubeVideo(ctx context.Context, videoID string) (youtube.VideoResponse, error) {
+	if manager.youtubeVideoLookup != nil {
+		return manager.youtubeVideoLookup(ctx, videoID)
+	}
+	return youtube.GetVideoByID(ctx, videoID)
+}
+
+func (manager *Manager) fetchYouTubeVideoOrRespond(ctx context.Context, interaction *Interaction, videoID string) (youtube.VideoResponse, bool) {
+	videoResponse, err := manager.lookupYouTubeVideo(ctx, videoID)
+	if err != nil {
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, youtubeVideoLookupFailureMessage(), true)
+		return youtube.VideoResponse{}, false
+	}
+	return videoResponse, true
+}
+
 func (manager *Manager) QueryAndQueue(ctx context.Context, transaction *sentry.Span, interaction *Interaction) {
 	defer func() {
 		if err := recover(); err != nil {
@@ -216,10 +237,8 @@ func (manager *Manager) QueryAndQueue(ctx context.Context, transaction *sentry.S
 
 	// user passed in a youtube url
 	if videoID != "" {
-		videoResponse, err := youtube.GetVideoByID(ctx, videoID)
-		if err != nil {
-			sentryhelper.CaptureException(ctx, err)
-			manager.SendError(interaction, "Error getting video stream: "+err.Error(), true)
+		videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID)
+		if !ok {
 			return
 		}
 

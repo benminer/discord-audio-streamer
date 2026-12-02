@@ -35,6 +35,20 @@ type searchResult struct {
 	Found    bool
 }
 
+func youtubePlaylistLookupFailureMessage(err error) string {
+	errMsg := err.Error()
+	switch {
+	case strings.Contains(errMsg, "not found"):
+		return "That playlist doesn't exist or has been deleted."
+	case strings.Contains(errMsg, "private"):
+		return "That playlist is private."
+	case strings.Contains(errMsg, "empty"):
+		return "That playlist is empty or contains no accessible videos."
+	default:
+		return "Couldn't fetch that playlist. Please try again shortly."
+	}
+}
+
 func (manager *Manager) handleYouTubePlaylist(ctx context.Context, interaction *Interaction, player *controller.GuildPlayer, playlistID string) {
 	log.Debugf("Processing YouTube playlist: %s", playlistID)
 
@@ -49,23 +63,16 @@ func (manager *Manager) handleYouTubePlaylist(ctx context.Context, interaction *
 	})
 
 	// Fetch playlist videos
-	playlistResult, err := youtube.GetPlaylistVideos(ctx, playlistID, config.Config.Youtube.PlaylistLimit)
+	lookup := manager.youtubePlaylistLookup
+	if lookup == nil {
+		lookup = youtube.GetPlaylistVideos
+	}
+	playlistResult, err := lookup(ctx, playlistID, config.Config.Youtube.PlaylistLimit)
 	if err != nil {
 		log.Errorf("Error fetching YouTube playlist: %v", err)
 		sentryhelper.CaptureException(ctx, err)
 
-		// Provide user-friendly error messages
-		errMsg := err.Error()
-		switch {
-		case strings.Contains(errMsg, "not found"):
-			manager.SendFollowup(ctx, interaction, "", "That playlist doesn't exist or has been deleted.", true)
-		case strings.Contains(errMsg, "private"):
-			manager.SendFollowup(ctx, interaction, "", "That playlist is private.", true)
-		case strings.Contains(errMsg, "empty"):
-			manager.SendFollowup(ctx, interaction, "", "That playlist is empty or contains no accessible videos.", true)
-		default:
-			manager.SendFollowup(ctx, interaction, "", "Error fetching playlist from YouTube: "+errMsg, true)
-		}
+		manager.SendFollowup(ctx, interaction, "", youtubePlaylistLookupFailureMessage(err), true)
 		return
 	}
 

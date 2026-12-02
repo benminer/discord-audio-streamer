@@ -1,9 +1,14 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +16,7 @@ import (
 
 	"beatbot/audio"
 	"beatbot/config"
+	"beatbot/discord"
 	"beatbot/youtube"
 
 	"github.com/bwmarrin/discordgo"
@@ -1985,5 +1991,311 @@ func TestListenForPlaybackEventsFencesStaleInvocationID(t *testing.T) {
 	p.playbackEventsMu.Unlock()
 	if gotInvocationID != 6 {
 		t.Fatalf("activePlaybackInvocationID = %d, want 6 after a newer event", gotInvocationID)
+	}
+}
+
+// --- User-facing error redaction regression tests ---
+//
+// Underlying extractor/playback errors can contain signed stream URLs,
+// query-string tokens, or other secrets. discord.SendFollowup/UpdateMessage
+// make real outbound HTTP calls with no test seam, so these tests install a
+// fake http.DefaultClient.Transport (process-global, restored via
+// t.Cleanup) that captures the outgoing JSON body instead of making any
+// real network request — letting these tests assert on the exact
+// user-facing "content" without ever touching Discord's API.
+
+// capturingTransport records every request body it sees and returns a
+// canned empty response, intercepting outbound HTTP without any real
+// network access.
+
+func TestHandleAddStreamExtractionFailureSendsRedactedResponse(t *testing.T) {
+	requests := make(chan *discord.FollowUpRequest, 1)
+	binDir := t.TempDir()
+	ytDlp := filepath.Join(binDir, "yt-dlp")
+	script := "#!/bin/sh\necho 'ERROR: [youtube] test-video: connection failed https://signed.example.com/stream?api_key=SECRETKEY123' >&2\nexit 1\n"
+	if err := os.WriteFile(ytDlp, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", binDir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("PATH", oldPath) })
+
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret song", VideoID: "test-video"},
+		Interaction: &GuildQueueItemInteraction{UserID: "user", InteractionToken: "token", AppID: "app"},
+	}
+	player := &GuildPlayer{GuildID: "guild", updateMessage: func(request *discord.FollowUpRequest) { requests <- request }}
+	player.handleAdd(QueueEvent{Type: EventAdd, Item: item})
+
+	select {
+	case request := <-requests:
+		if strings.Contains(request.Content, "signed.example.com") || strings.Contains(request.Content, "SECRETKEY123") {
+			t.Fatalf("handleAdd followup leaked the raw extraction error: %q", request.Content)
+		}
+		if !strings.Contains(request.Content, "Can't play **Secret song** right now") {
+			t.Fatalf("handleAdd followup content = %q, want generic playback failure", request.Content)
+		}
+		if request.Flags != 64 {
+			t.Fatalf("followup flags = %d, want ephemeral flag 64", request.Flags)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for handleAdd followup")
+	}
+}
+
+type capturingTransport struct {
+	mu       sync.Mutex
+	bodies   []string
+	requests []*http.Request
+}
+
+func (c *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		body, _ = io.ReadAll(req.Body)
+		req.Body.Close()
+	}
+	c.mu.Lock()
+	c.bodies = append(c.bodies, string(body))
+	c.requests = append(c.requests, req)
+	c.mu.Unlock()
+	return &http.Response{
+		StatusCode: 204,
+		Status:     "204 No Content",
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Header:     make(http.Header),
+		Request:    req,
+	}, nil
+}
+
+func (c *capturingTransport) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.bodies...)
+}
+
+// installCapturingHTTPTransport replaces http.DefaultClient.Transport (what
+// discord.SendFollowup/UpdateMessage use) for the duration of the test.
+func installCapturingHTTPTransport(t *testing.T) *capturingTransport {
+	t.Helper()
+	ct := &capturingTransport{}
+	old := http.DefaultClient.Transport
+	http.DefaultClient.Transport = ct
+	t.Cleanup(func() {
+		http.DefaultClient.Transport = old
+	})
+	return ct
+}
+
+// waitForCapturedRequest polls for at least n captured HTTP bodies.
+func waitForCapturedRequest(t *testing.T, ct *capturingTransport, n int, timeout time.Duration) []string {
+	t.Helper()
+	deadline := time.After(timeout)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if got := ct.snapshot(); len(got) >= n {
+			return got
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("expected at least %d captured HTTP request(s), got %d", n, len(ct.snapshot()))
+		case <-ticker.C:
+		}
+	}
+}
+
+const fakeSignedURLSecret = "https://signed.example.com/stream?api_key=SECRETKEY123&expires=999"
+
+// TestListenForLoadEventsMaxAttemptsRemovalRedactsErrorKeepsTimeoutClassification
+// verifies that when a load error exhausts max attempts, the permanent-removal
+// followup still correctly classifies an "ffmpeg timed out" error (distinct
+// wording) while never including the raw error text — which here contains a
+// fake signed URL with an API key — in the user-facing message.
+func TestListenForLoadEventsMaxAttemptsRemovalRedactsErrorKeepsTimeoutClassification(t *testing.T) {
+	ct := installCapturingHTTPTransport(t)
+
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret Song", VideoID: "secret-video"},
+		MaxAttempts: 1,
+		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
+	}
+	p := &GuildPlayer{
+		GuildID:          "g",
+		Queue:            &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
+		Loader:           &audio.Loader{Notifications: make(chan audio.PlaybackNotification, 1)},
+		loadListenerStop: make(chan struct{}),
+		playbackState:    newPlaybackState(),
+	}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: item}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{item: 1}
+
+	p.listenForLoadEvents()
+	defer close(p.loadListenerStop)
+
+	fakeErr := fmt.Errorf("ffmpeg timed out while fetching %s (403)", fakeSignedURLSecret)
+	videoID := item.Video.VideoID
+	p.Loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoadError,
+		PlaybackEpoch: p.playbackEpoch.Load(),
+		LoadRequestID: 1,
+		VideoID:       &videoID,
+		Error:         &fakeErr,
+	}
+
+	bodies := waitForCapturedRequest(t, ct, 1, 2*time.Second)
+	content := bodies[0]
+
+	if !strings.Contains(content, "too long") {
+		t.Fatalf("captured content = %q, want the ffmpeg-timeout classification wording ('too long')", content)
+	}
+	if !strings.Contains(content, "Permanently removed") {
+		t.Fatalf("captured content = %q, want the permanent-removal wording", content)
+	}
+	if strings.Contains(content, "signed.example.com") || strings.Contains(content, "api_key") || strings.Contains(content, "SECRETKEY123") {
+		t.Fatalf("captured content leaked the raw error/secret URL: %q", content)
+	}
+
+	if got := p.GetQueueSnapshot(); len(got) != 0 {
+		t.Fatalf("expected the item removed from the queue after exhausting max attempts, got %v", got)
+	}
+}
+
+// TestListenForLoadEventsRetryRedactsNonTimeoutError verifies the ordinary
+// retry path (not yet at max attempts, not a 403) sends a generic retry
+// message that never includes the raw error/secret.
+func TestListenForLoadEventsRetryRedactsNonTimeoutError(t *testing.T) {
+	ct := installCapturingHTTPTransport(t)
+
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret Song 2", VideoID: "secret-video-2"},
+		MaxAttempts: 3,
+		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
+	}
+	p := &GuildPlayer{
+		GuildID:          "g",
+		Queue:            &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
+		Loader:           &audio.Loader{Notifications: make(chan audio.PlaybackNotification, 1)},
+		loadListenerStop: make(chan struct{}),
+		playbackState:    newPlaybackState(),
+	}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: item}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{item: 1}
+
+	p.listenForLoadEvents()
+	defer close(p.loadListenerStop)
+
+	fakeErr := fmt.Errorf("decode failed for %s", fakeSignedURLSecret)
+	videoID := item.Video.VideoID
+	p.Loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoadError,
+		PlaybackEpoch: p.playbackEpoch.Load(),
+		LoadRequestID: 1,
+		VideoID:       &videoID,
+		Error:         &fakeErr,
+	}
+
+	bodies := waitForCapturedRequest(t, ct, 1, 2*time.Second)
+	content := bodies[0]
+
+	if !strings.Contains(content, "retrying") {
+		t.Fatalf("captured content = %q, want the retry wording", content)
+	}
+	if strings.Contains(content, "signed.example.com") || strings.Contains(content, "api_key") || strings.Contains(content, "SECRETKEY123") {
+		t.Fatalf("captured content leaked the raw error/secret URL: %q", content)
+	}
+
+	if got := p.GetQueueSnapshot(); len(got) != 1 {
+		t.Fatalf("expected the item still queued for retry, got %v", got)
+	}
+}
+
+// TestListenForLoadEventsOn403NeverSendsAMessage verifies the 403
+// classification is preserved (it takes the refresh-and-retry path, not
+// the generic retry message) and — since it never calls Discord at all for
+// this case — trivially cannot leak anything to the user.
+func TestListenForLoadEventsOn403NeverSendsAMessage(t *testing.T) {
+	ct := installCapturingHTTPTransport(t)
+
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret Song 3", VideoID: "secret-video-3"},
+		MaxAttempts: 3,
+		Context:     context.Background(),
+		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
+	}
+	p := &GuildPlayer{
+		GuildID:          "g",
+		Queue:            &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
+		Loader:           &audio.Loader{Notifications: make(chan audio.PlaybackNotification, 1)},
+		loadListenerStop: make(chan struct{}),
+		playbackState:    newPlaybackState(),
+	}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: item}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{item: 1}
+
+	p.listenForLoadEvents()
+	defer close(p.loadListenerStop)
+
+	fakeErr := fmt.Errorf("403 Forbidden fetching %s", fakeSignedURLSecret)
+	videoID := item.Video.VideoID
+	p.Loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoadError,
+		PlaybackEpoch: p.playbackEpoch.Load(),
+		LoadRequestID: 1,
+		VideoID:       &videoID,
+		Error:         &fakeErr,
+	}
+
+	// Give it a fair chance to (wrongly) send something, then confirm it never did.
+	time.Sleep(300 * time.Millisecond)
+	if bodies := ct.snapshot(); len(bodies) != 0 {
+		t.Fatalf("a 403 load error sent %d HTTP request(s), want 0 (it should refresh-and-retry silently): %v", len(bodies), bodies)
+	}
+
+	if got := p.GetQueueSnapshot(); len(got) != 1 {
+		t.Fatalf("expected the item still queued (403 retries, does not remove), got %v", got)
+	}
+}
+
+// TestListenForPlaybackEventsGenericErrorRedactsMessage verifies the
+// PlaybackError path's user-facing followup is the fixed generic message,
+// never the raw underlying error (which here contains a fake secret URL).
+func TestListenForPlaybackEventsGenericErrorRedactsMessage(t *testing.T) {
+	ct := installCapturingHTTPTransport(t)
+
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret Song 4", VideoID: "secret-video-4"},
+		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
+	}
+	p := &GuildPlayer{
+		GuildID:              "g",
+		Player:               &audio.Player{Notifications: make(chan audio.PlaybackNotification, 1)},
+		Queue:                &GuildQueue{Items: []*GuildQueueItem{item}},
+		playbackState:        newPlaybackState(),
+		playbackListenerStop: make(chan struct{}),
+	}
+
+	p.listenForPlaybackEvents()
+	defer close(p.playbackListenerStop)
+
+	fakeErr := fmt.Errorf("connection reset fetching %s", fakeSignedURLSecret)
+	videoID := item.Video.VideoID
+	p.Player.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackError,
+		PlaybackEpoch: p.playbackEpoch.Load(),
+		VideoID:       &videoID,
+		Error:         &fakeErr,
+	}
+
+	bodies := waitForCapturedRequest(t, ct, 1, 2*time.Second)
+	content := bodies[0]
+
+	if !strings.Contains(content, "Something went wrong while playing") {
+		t.Fatalf("captured content = %q, want the fixed generic playback-error wording", content)
+	}
+	if strings.Contains(content, "signed.example.com") || strings.Contains(content, "api_key") || strings.Contains(content, "SECRETKEY123") {
+		t.Fatalf("captured content leaked the raw error/secret URL: %q", content)
 	}
 }
