@@ -19,6 +19,7 @@ import (
 	"beatbot/controller"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
+	"beatbot/youtube"
 )
 
 type Response struct {
@@ -101,6 +102,9 @@ type Manager struct {
 	BotToken   string
 	Controller *controller.Controller
 	Hints      *Hints
+
+	youtubeVideoLookup    func(context.Context, string) (youtube.VideoResponse, error)
+	youtubePlaylistLookup func(context.Context, string, int) (*youtube.PlaylistResult, error)
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
