@@ -2484,7 +2484,9 @@ func (p *GuildPlayer) Add(ctx context.Context, video youtube.VideoResponse, user
 		Item: item,
 	}:
 	default:
-		// This is a warning, not an error - queue is full but not broken
+		// Preserve the kick even when the listener's buffer is full. handleAdd
+		// rechecks membership after the queue lock is released.
+		go p.handleAdd(QueueEvent{Type: EventAdd, Item: item})
 		msg := "Queue notifications channel is full for guild " + p.GuildID
 		sentryhelper.CaptureMessage(ctx, msg)
 		log.Warn(msg)
