@@ -2026,8 +2026,15 @@ func TestHandleAddStreamExtractionFailureSendsRedactedResponse(t *testing.T) {
 	item := &GuildQueueItem{
 		Video:       youtube.VideoResponse{Title: "Secret song", VideoID: "test-video"},
 		Interaction: &GuildQueueItemInteraction{UserID: "user", InteractionToken: "token", AppID: "app"},
+		streamReady: make(chan struct{}),
 	}
-	player := &GuildPlayer{GuildID: "guild", updateMessage: func(request *discord.FollowUpRequest) { requests <- request }}
+	player := &GuildPlayer{
+		GuildID:       "guild",
+		Queue:         &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
+		playbackState: newPlaybackState(),
+		updateMessage: func(request *discord.FollowUpRequest) { requests <- request },
+	}
+	player.playbackRecovering.Store(true) // Keep the test focused on error reporting, not post-load playback.
 	player.handleAdd(QueueEvent{Type: EventAdd, Item: item})
 
 	select {
