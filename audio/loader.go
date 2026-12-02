@@ -22,18 +22,22 @@ type Loader struct {
 }
 
 type LoadJob struct {
-	URL      string
-	VideoID  string
-	Title    string
-	Duration time.Duration
+	PlaybackEpoch uint64
+	LoadRequestID uint64
+	URL           string
+	VideoID       string
+	Title         string
+	Duration      time.Duration
 }
 
 type LoadResult struct {
-	ffmpegOut io.ReadCloser
-	VideoID   string
-	Title     string
-	Error     *error
-	Duration  time.Duration
+	PlaybackEpoch uint64
+	LoadRequestID uint64
+	ffmpegOut     io.ReadCloser
+	VideoID       string
+	Title         string
+	Error         *error
+	Duration      time.Duration
 }
 
 func NewLoader() *Loader {
@@ -69,6 +73,10 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		span.Finish()
 	}()
 
+	if ctx.Err() != nil {
+		return
+	}
+
 	// Drain any stale cancel signal left over from a previous Cancel() call
 	// that arrived before a prior Load() reached its select. Without this,
 	// a cancel meant for the previous load would abort this new one.
@@ -79,8 +87,10 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 	}
 
 	l.Notifications <- PlaybackNotification{
-		Event:   PlaybackLoading,
-		VideoID: &job.VideoID,
+		PlaybackEpoch: job.PlaybackEpoch,
+		LoadRequestID: job.LoadRequestID,
+		Event:         PlaybackLoading,
+		VideoID:       &job.VideoID,
 	}
 
 	// Memory-based buffering approach:
@@ -90,7 +100,7 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 	// - Go 1.24+ GC handles ~55MB allocations well without noticeable pauses
 	// - Simpler player.go code with binary.Read()
 
-	ffmpeg := exec.Command("ffmpeg",
+	ffmpeg := exec.CommandContext(ctx, "ffmpeg",
 		"-i", job.URL,
 		"-f", "s16le",
 		"-ar", "48000",
@@ -110,9 +120,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		sentry.CaptureException(detailedErr)
 		span.Status = sentry.SpanStatusInternalError
 		l.Notifications <- PlaybackNotification{
-			Event:   PlaybackLoadError,
-			VideoID: &job.VideoID,
-			Error:   &detailedErr,
+			PlaybackEpoch: job.PlaybackEpoch,
+			LoadRequestID: job.LoadRequestID,
+			Event:         PlaybackLoadError,
+			VideoID:       &job.VideoID,
+			Error:         &detailedErr,
 		}
 		return
 	}
@@ -126,9 +138,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		sentry.CaptureException(detailedErr)
 		span.Status = sentry.SpanStatusInternalError
 		l.Notifications <- PlaybackNotification{
-			Event:   PlaybackLoadError,
-			VideoID: &job.VideoID,
-			Error:   &detailedErr,
+			PlaybackEpoch: job.PlaybackEpoch,
+			LoadRequestID: job.LoadRequestID,
+			Event:         PlaybackLoadError,
+			VideoID:       &job.VideoID,
+			Error:         &detailedErr,
 		}
 		return
 	}
@@ -175,10 +189,21 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		// Drain the done channel to let the goroutine exit cleanly
 		go func() { <-done }()
 		l.Notifications <- PlaybackNotification{
-			Event:   PlaybackLoadCanceled,
-			VideoID: &job.VideoID,
+			PlaybackEpoch: job.PlaybackEpoch,
+			LoadRequestID: job.LoadRequestID,
+			Event:         PlaybackLoadCanceled,
+			VideoID:       &job.VideoID,
 		}
 		log.Tracef("sent load canceled event for %s", job.VideoID)
+		return
+
+	case <-ctx.Done():
+		if ffmpeg.Process != nil {
+			_ = ffmpeg.Process.Kill()
+			_ = ffmpeg.Wait()
+		}
+		go func() { <-done }()
+		l.Notifications <- PlaybackNotification{Event: PlaybackLoadCanceled, VideoID: &job.VideoID, PlaybackEpoch: job.PlaybackEpoch, LoadRequestID: job.LoadRequestID}
 		return
 
 	case res := <-done:
@@ -197,9 +222,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 				ffmpeg.Wait() // Reap zombie process
 			}
 			l.Notifications <- PlaybackNotification{
-				Event:   PlaybackLoadError,
-				VideoID: &job.VideoID,
-				Error:   &detailedErr,
+				PlaybackEpoch: job.PlaybackEpoch,
+				LoadRequestID: job.LoadRequestID,
+				Event:         PlaybackLoadError,
+				VideoID:       &job.VideoID,
+				Error:         &detailedErr,
 			}
 			return
 		}
@@ -215,9 +242,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 			sentry.CaptureException(detailedErr)
 			span.Status = sentry.SpanStatusInternalError
 			l.Notifications <- PlaybackNotification{
-				Event:   PlaybackLoadError,
-				VideoID: &job.VideoID,
-				Error:   &detailedErr,
+				PlaybackEpoch: job.PlaybackEpoch,
+				LoadRequestID: job.LoadRequestID,
+				Event:         PlaybackLoadError,
+				VideoID:       &job.VideoID,
+				Error:         &detailedErr,
 			}
 			return
 		}
@@ -235,13 +264,17 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 
 		output := io.NopCloser(bytes.NewReader(res.buf.Bytes()))
 		l.Notifications <- PlaybackNotification{
-			Event:   PlaybackLoaded,
-			VideoID: &job.VideoID,
+			PlaybackEpoch: job.PlaybackEpoch,
+			LoadRequestID: job.LoadRequestID,
+			Event:         PlaybackLoaded,
+			VideoID:       &job.VideoID,
 			LoadResult: &LoadResult{
-				ffmpegOut: output,
-				VideoID:   job.VideoID,
-				Title:     job.Title,
-				Duration:  duration,
+				PlaybackEpoch: job.PlaybackEpoch,
+				LoadRequestID: job.LoadRequestID,
+				ffmpegOut:     output,
+				VideoID:       job.VideoID,
+				Title:         job.Title,
+				Duration:      duration,
 			},
 		}
 		log.Tracef("sent loaded event for %s", job.VideoID)
@@ -263,9 +296,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		// Drain the done channel to let the goroutine exit cleanly
 		go func() { <-done }()
 		l.Notifications <- PlaybackNotification{
-			Event:   PlaybackLoadError,
-			VideoID: &job.VideoID,
-			Error:   &detailedErr,
+			PlaybackEpoch: job.PlaybackEpoch,
+			LoadRequestID: job.LoadRequestID,
+			Event:         PlaybackLoadError,
+			VideoID:       &job.VideoID,
+			Error:         &detailedErr,
 		}
 		return
 	}
