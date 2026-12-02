@@ -130,6 +130,8 @@ type GuildPlayer struct {
 	playbackLoadSequence       uint64
 	playbackLoads              map[uint64]*GuildQueueItem
 	playbackItemLoads          map[*GuildQueueItem]uint64
+	idleAdvanceItem            *GuildQueueItem // playbackEventsMu; failure-driven continuation
+	idleAdvanceEpoch           uint64
 	activePlaybackData         *audio.LoadResult
 	voiceLifecycleMu           sync.Mutex // protects monitor ownership and recovery admission/retries
 	voiceRecoveryCtx           context.Context
@@ -613,6 +615,10 @@ func (p *GuildPlayer) playNext() {
 }
 
 func (p *GuildPlayer) play(ctx context.Context, data *audio.LoadResult) {
+	p.playWithIdleGuard(ctx, data, nil)
+}
+
+func (p *GuildPlayer) playWithIdleGuard(ctx context.Context, data *audio.LoadResult, item *GuildQueueItem) {
 	p.playbackEventsMu.Lock()
 	if data == nil || p.playbackRecovering.Load() || data.PlaybackEpoch != p.playbackEpoch.Load() || p.activePlaybackData == data {
 		p.playbackEventsMu.Unlock()
@@ -625,6 +631,24 @@ func (p *GuildPlayer) play(ctx context.Context, data *audio.LoadResult) {
 		p.playbackEventsMu.Unlock()
 		return
 	}
+	if item != nil {
+		p.Queue.Mutex.Lock()
+		stillHead := len(p.Queue.Items) > 0 && p.Queue.Items[0] == item
+		valid := stillHead && item.LoadResult == data && data.LoadRequestID != 0 && p.idleAdvanceItem == item && p.idleAdvanceEpoch == data.PlaybackEpoch
+		if !valid || p.playbackState == nil || p.Player == nil || p.playbackState.Current() != nil || p.Player.IsPlaying() || p.activePlaybackData != nil {
+			// A stale result for the same item must not erase a newer load's intent.
+			if !stillHead && p.idleAdvanceItem == item {
+				p.idleAdvanceItem = nil
+			}
+			p.Queue.Mutex.Unlock()
+			p.playbackEventsMu.Unlock()
+			return
+		}
+		// Reserve under the same queue lock as the head/result identity check.
+		p.activePlaybackData = data
+		p.idleAdvanceItem = nil
+		p.Queue.Mutex.Unlock()
+	}
 	p.activePlaybackData = data
 	ctx, cancel := p.contextForPlaybackEpoch(ctx)
 	epoch := data.PlaybackEpoch
@@ -634,6 +658,16 @@ func (p *GuildPlayer) play(ctx context.Context, data *audio.LoadResult) {
 		p.playbackEventsMu.Lock()
 		if p.activePlaybackData == data {
 			p.activePlaybackData = nil
+			if p.idleAdvanceItem != nil && p.idleAdvanceEpoch == p.playbackEpoch.Load() && !p.playbackRecovering.Load() {
+				p.Queue.Mutex.Lock()
+				stillHead := len(p.Queue.Items) > 0 && p.Queue.Items[0] == p.idleAdvanceItem
+				p.Queue.Mutex.Unlock()
+				if stillHead {
+					go p.prepareNextForEpochInternal(p.idleAdvanceEpoch, true, true)
+				} else {
+					p.idleAdvanceItem = nil
+				}
+			}
 		}
 		p.playbackEventsMu.Unlock()
 	}()
@@ -678,6 +712,23 @@ func (p *GuildPlayer) handleAdd(event QueueEvent) {
 	// they become the head, so bulk playlists cannot monopolize extractors.
 	if index := p.getIndexForItem(event.Item); index >= 0 && index <= 1 {
 		p.ensureStreamResolution(event.Item)
+	}
+}
+
+// A failed idle head needs the normal next-item path to remove it and advance.
+// Playback admission remains fenced by the current epoch and exact queue head.
+func (p *GuildPlayer) advanceFailedIdleHead(item *GuildQueueItem) {
+	p.playbackEventsMu.Lock()
+	defer p.playbackEventsMu.Unlock()
+	if p.playbackRecovering.Load() || p.playbackState == nil || p.Player == nil || p.GetNext() != item || p.playbackState.Current() != nil || p.Player.IsPlaying() {
+		return
+	}
+	p.VoiceChannelMutex.RLock()
+	connected := p.VoiceConnection != nil && p.VoiceChannelID != nil
+	p.VoiceChannelMutex.RUnlock()
+	if connected {
+		p.idleAdvanceItem, p.idleAdvanceEpoch = item, p.playbackEpoch.Load()
+		go p.prepareNextForEpochInternal(p.playbackEpoch.Load(), true, true)
 	}
 }
 
@@ -763,6 +814,7 @@ func (p *GuildPlayer) resolveStream(item *GuildQueueItem) {
 			if event.Item.streamReady != nil {
 				close(event.Item.streamReady)
 			}
+			p.advanceFailedIdleHead(event.Item)
 			return
 		}
 
@@ -785,6 +837,7 @@ func (p *GuildPlayer) resolveStream(item *GuildQueueItem) {
 		if event.Item.streamReady != nil {
 			close(event.Item.streamReady)
 		}
+		p.advanceFailedIdleHead(event.Item)
 		return
 	}
 streamReady:
@@ -1010,6 +1063,19 @@ func (p *GuildPlayer) removeItemByVideoID(videoID string) int {
 	return -1
 }
 
+// removeHeadIfSame makes the identity check and removal one queue operation.
+func (p *GuildPlayer) removeHeadIfSame(item *GuildQueueItem) bool {
+	p.Queue.Mutex.Lock()
+	defer p.Queue.Mutex.Unlock()
+	if len(p.Queue.Items) == 0 || p.Queue.Items[0] != item {
+		return false
+	}
+	item.LoadResult = nil
+	p.Queue.Items[0] = nil
+	p.Queue.Items = p.Queue.Items[1:]
+	return true
+}
+
 func (p *GuildPlayer) getIndexForItem(queueItem *GuildQueueItem) int {
 	p.Queue.Mutex.Lock()
 	defer p.Queue.Mutex.Unlock()
@@ -1101,7 +1167,11 @@ func (p *GuildPlayer) listenForLoadEvents() {
 								if ctx == nil {
 									ctx = context.Background()
 								}
-								go p.play(ctx, event.LoadResult)
+								if p.idleAdvanceItem == queueItem && p.idleAdvanceEpoch == event.PlaybackEpoch {
+									go p.playWithIdleGuard(ctx, event.LoadResult, queueItem)
+								} else {
+									go p.play(ctx, event.LoadResult)
+								}
 							} else {
 								log.Tracef("loaded song ready for index %d, setting load result", queueIndex)
 								queueItem.LoadResult = event.LoadResult
