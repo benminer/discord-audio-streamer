@@ -24,6 +24,11 @@ import (
 // video requires age verification. The caller should handle this separately
 // from generic yt-dlp errors (e.g. no Sentry capture, user-friendly message).
 var ErrAgeRestricted = errors.New("age restricted")
+var ErrStreamBusy = errors.New("stream extractor busy")
+
+// Bound concurrent extractor processes across guilds, including retry and radio
+// requests. Waiting callers retain their context so cancellation releases them.
+var streamExtractionSlots = make(chan struct{}, 3)
 
 type VideoResponse struct {
 	Title       string        `json:"title"`
@@ -463,6 +468,24 @@ func Query(ctx context.Context, query string) []VideoResponse {
 }
 
 func GetVideoStream(ctx context.Context, videoResponse VideoResponse) (*YoutubeStream, error) {
+	// Detached queue contexts have no deadline; distinguish contention from a
+	// failed extraction so callers can defer instead of dropping a queue item.
+	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelWait()
+	select {
+	case <-waitCtx.Done():
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrStreamBusy
+	case streamExtractionSlots <- struct{}{}:
+	}
+	defer func() { <-streamExtractionSlots }()
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	logger := log.WithFields(log.Fields{"module": "youtube", "video_id": videoResponse.VideoID, "function": "GetVideoStream"})
 
 	// Start span for yt-dlp execution
@@ -477,7 +500,7 @@ func GetVideoStream(ctx context.Context, videoResponse VideoResponse) (*YoutubeS
 	ytUrl := "https://www.youtube.com/watch?v=" + videoResponse.VideoID
 	logger.Tracef("getting video stream for %s", ytUrl)
 	for i := range 3 {
-		cmd := exec.Command("yt-dlp",
+		cmd := exec.CommandContext(ctx, "yt-dlp",
 			"-f", "bestaudio",
 			"--no-playlist",
 			"--socket-timeout", "10",
@@ -487,9 +510,13 @@ func GetVideoStream(ctx context.Context, videoResponse VideoResponse) (*YoutubeS
 			"-g",
 			"--no-warnings",
 			ytUrl)
+		cmd.WaitDelay = time.Second
 
 		output, err = cmd.CombinedOutput()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			logger.WithFields(log.Fields{
 				"attempt": i + 1,
 				"error":   err,

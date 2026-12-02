@@ -3,10 +3,41 @@ package controller
 import (
 	"beatbot/youtube"
 	"context"
+	"errors"
 	"time"
 
 	"beatbot/audio"
 )
+
+func resolveStreamWhileQueued(ctx context.Context, stillQueued func() bool, resolve func(context.Context) (*youtube.YoutubeStream, error)) (*youtube.YoutubeStream, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !stillQueued() {
+			return nil, context.Canceled
+		}
+		stream, err := resolve(ctx)
+		if !errors.Is(err, youtube.ErrStreamBusy) {
+			return stream, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !stillQueued() {
+			return nil, context.Canceled
+		}
+		timer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 // contextForPlaybackEpoch retains the epoch's cancellation even for a goroutine
 // that has been admitted but has not entered the audio player yet.
@@ -122,6 +153,9 @@ func (p *GuildPlayer) prepareNextForEpoch(epoch uint64, play bool) {
 		return
 	}
 	next := p.GetNext()
+	if next != nil {
+		p.ensureStreamResolution(next)
+	}
 	ready := next != nil && next.WaitForStreamURL()
 	p.playbackEventsMu.Lock()
 	defer p.playbackEventsMu.Unlock()
@@ -324,9 +358,16 @@ func (p *GuildPlayer) applySpeakingIntent(speaking bool, epoch, seq uint64) {
 }
 
 func (p *GuildPlayer) refreshStreamForEpoch(item *GuildQueueItem, epoch uint64) {
+	if item == nil || p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch {
+		return
+	}
 	ctx, cancel := p.contextForPlaybackEpoch(item.Context)
 	defer cancel()
-	stream, err := youtube.GetVideoStream(ctx, item.Video)
+	stream, err := resolveStreamWhileQueued(ctx, func() bool {
+		return !p.playbackRecovering.Load() && p.playbackEpoch.Load() == epoch && p.getIndexForItem(item) >= 0
+	}, func(ctx context.Context) (*youtube.YoutubeStream, error) {
+		return p.getVideoStream(ctx, item.Video)
+	})
 	p.playbackEventsMu.Lock()
 	defer p.playbackEventsMu.Unlock()
 	if ctx.Err() != nil || p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch || p.getIndexForItem(item) < 0 {
