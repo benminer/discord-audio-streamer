@@ -59,6 +59,9 @@ type Player struct {
 	activeCanPause             bool // protected by activeMu; false for announcements/transitions
 	playbackStartTime          time.Time
 	playbackPosition           atomic.Int64 // microseconds
+	recoveryEpoch              uint64       // protected by activeMu; last song invocation
+	recoveryVideoID            string       // protected by activeMu
+	recoveryInvocationID       uint64       // protected by activeMu
 	ttsConsumer                TTSConsumer  // reads pre-generated TTS for song transitions
 }
 
@@ -119,8 +122,12 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 	p.activeDone = done
 	p.stopSignal = stop
 	p.activeEpoch = epoch
+	p.recoveryEpoch = epoch
+	p.recoveryVideoID = data.VideoID
+	p.playbackPosition.Store(data.StartOffset.Microseconds())
 	p.playbackInvocationSequence++
 	p.activePlaybackInvocationID = p.playbackInvocationSequence
+	p.recoveryInvocationID = p.activePlaybackInvocationID
 	commands := make(chan playbackCommand, playbackCommandBuffer)
 	p.activeCommands = commands
 	p.activeCanPause = true
@@ -155,7 +162,6 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 	p.fadeOutRemaining.Store(0)
 	// Initialize position tracking
 	p.playbackStartTime = time.Now()
-	p.playbackPosition.Store(0)
 	firstPacket := true
 	buffer := make([]int16, 960*2)
 	rawBuf := make([]byte, 960*2*2)
@@ -421,13 +427,6 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 			maxEncodeNanos = 0
 		}
 
-		// Update position tracking BEFORE sending (each opus frame is 20ms)
-		// This ensures position stays accurate even if send fails
-		if !paused && !p.stopping.Load() {
-			currentPos := p.playbackPosition.Load() + 20000 // 20ms in microseconds
-			p.playbackPosition.Store(currentPos)
-		}
-
 		frame := make([]byte, encoded)
 		copy(frame, opusBuffer[:encoded])
 		if !safeSendOpusStop(voiceChannel, stop, ctx.Done(), frame) {
@@ -439,6 +438,9 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 			p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 			span.Status = sentry.SpanStatusCanceled
 			return nil
+		}
+		if !paused && !p.stopping.Load() {
+			p.playbackPosition.Add(20000)
 		}
 	}
 }
@@ -847,4 +849,15 @@ func (p *Player) GetPosition() time.Duration {
 
 	microseconds := p.playbackPosition.Load()
 	return time.Duration(microseconds) * time.Microsecond
+}
+
+// RecoveryPosition retains the last song position after its player exits.
+// It is a send-queue position, not confirmation that listeners heard audio.
+func (p *Player) RecoveryPosition(epoch, invocationID uint64, videoID string) (time.Duration, bool) {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if invocationID == 0 || p.recoveryEpoch != epoch || p.recoveryInvocationID != invocationID || p.recoveryVideoID != videoID {
+		return 0, false
+	}
+	return time.Duration(p.playbackPosition.Load()) * time.Microsecond, true
 }

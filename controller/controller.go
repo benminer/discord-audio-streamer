@@ -204,6 +204,7 @@ type GuildQueueItemInteraction struct {
 }
 
 type GuildQueueItem struct {
+	RecoveryOffset time.Duration // preserved only on the interrupted item
 	Video          youtube.VideoResponse
 	Stream         *youtube.YoutubeStream
 	streamReady    chan struct{} // closed by handleAdd when Stream is set; replaces the busy-poll
@@ -1067,6 +1068,12 @@ func (p *GuildPlayer) listenForLoadEvents() {
 						log.Tracef("[loaderror] queueItem: %+v", queueItem)
 
 						if queueItem != nil {
+							if queueItem.RecoveryOffset > 0 && !strings.Contains(errStr, "403 Forbidden") {
+								queueItem.RecoveryOffset = 0
+								// Reserve a real zero-offset attempt even when earlier
+								// failures consumed the normal retry budget.
+								queueItem.LoadAttempts = 0
+							}
 							// Increment load attempts for circuit breaker
 							queueItem.LoadAttempts++
 
@@ -2880,12 +2887,26 @@ func (p *GuildPlayer) detachVoiceForRecovery(ctx context.Context) (*GuildQueueIt
 		return nil, "", nil, false
 	}
 
-	if !p.playbackRecovering.Load() {
-		p.invalidatePlaybackEpochLocked()
-	}
 	p.currentItemMutex.RLock()
 	savedItem := p.CurrentItem
 	p.currentItemMutex.RUnlock()
+	if !p.playbackRecovering.Load() {
+		if savedItem != nil && savedItem.ProbedDuration > 0 && p.Player != nil {
+			if pos, ok := p.Player.RecoveryPosition(p.playbackEpoch.Load(), p.activePlaybackInvocationID, savedItem.Video.VideoID); ok {
+				p.VoiceChannelMutex.RLock()
+				buffered := 0
+				if p.VoiceConnection != nil {
+					buffered = cap(p.VoiceConnection.OpusSend)
+				}
+				p.VoiceChannelMutex.RUnlock()
+				offset := pos - time.Duration(buffered)*20*time.Millisecond - time.Second
+				if offset >= 5*time.Second && offset < savedItem.ProbedDuration-3*time.Second {
+					savedItem.RecoveryOffset = offset
+				}
+			}
+		}
+		p.invalidatePlaybackEpochLocked()
+	}
 
 	p.VoiceChannelMutex.Lock()
 	channelID := ""
@@ -2945,6 +2966,7 @@ func (p *GuildPlayer) commitVoiceRecovery(ctx context.Context, vc *discordgo.Voi
 
 	if savedItem != nil && p.Queue != nil {
 		freshItem := &GuildQueueItem{
+			RecoveryOffset: savedItem.RecoveryOffset,
 			Video:          savedItem.Video,
 			ProbedDuration: savedItem.ProbedDuration,
 			AddedAt:        time.Now(),

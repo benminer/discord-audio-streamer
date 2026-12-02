@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -2297,5 +2298,267 @@ func TestListenForPlaybackEventsGenericErrorRedactsMessage(t *testing.T) {
 	}
 	if strings.Contains(content, "signed.example.com") || strings.Contains(content, "api_key") || strings.Contains(content, "SECRETKEY123") {
 		t.Fatalf("captured content leaked the raw error/secret URL: %q", content)
+	}
+}
+
+func TestDetachVoiceRecoveryCapturesTaggedPositionAndCarriesRewindOffset(t *testing.T) {
+	player, err := audio.NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	const epoch uint64 = 91
+	const start = 30 * time.Second
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 50)}
+	drainDone := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+			case <-drainDone:
+				return
+			}
+		}
+	}()
+	ffmpegDir := t.TempDir()
+	ffmpegPath := filepath.Join(ffmpegDir, "ffmpeg")
+	if err := os.WriteFile(ffmpegPath, []byte("#!/bin/sh\nhead -c 3840 /dev/zero\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", ffmpegDir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("PATH", oldPath) })
+	loader := audio.NewLoader()
+	loader.Load(context.Background(), audio.LoadJob{URL: "fake://source", VideoID: "recover-song", Title: "recover-song", StartOffset: start})
+	var data *audio.LoadResult
+	loadDeadline := time.After(5 * time.Second)
+	for data == nil {
+		select {
+		case event := <-loader.Notifications:
+			if event.Event == audio.PlaybackLoadError {
+				t.Fatalf("fake ffmpeg load failed: %v", event.Error)
+			}
+			if event.Event == audio.PlaybackLoaded {
+				data = event.LoadResult
+			}
+		case <-loadDeadline:
+			t.Fatal("timed out waiting for fake ffmpeg load")
+		}
+	}
+	data.Duration = 120 * time.Second
+	done := make(chan error, 1)
+	go func() { done <- player.PlayWithEpoch(context.Background(), data, vc, epoch) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("PlayWithEpoch: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("player did not finish")
+	}
+	close(drainDone)
+
+	var invocationID uint64
+	for {
+		select {
+		case event := <-player.Notifications:
+			if event.Event == audio.PlaybackStarted {
+				invocationID = event.PlaybackInvocationID
+			}
+		default:
+			goto notificationsDrained
+		}
+	}
+notificationsDrained:
+	if invocationID == 0 {
+		t.Fatal("player emitted no nonzero song invocation ID")
+	}
+	position, ok := player.RecoveryPosition(epoch, invocationID, "recover-song")
+	if !ok {
+		t.Fatal("player did not retain matching song position after exit")
+	}
+
+	channelID := "voice-channel"
+	oldItem := &GuildQueueItem{Video: youtube.VideoResponse{VideoID: "recover-song", Title: "recover-song"}, ProbedDuration: 120 * time.Second}
+	queue := &GuildQueue{Items: []*GuildQueueItem{}, notifications: make(chan QueueEvent, 2)}
+	guildPlayer := &GuildPlayer{Queue: queue, VoiceChannelID: &channelID, VoiceConnection: vc, CurrentItem: oldItem, Player: player}
+	guildPlayer.playbackEpoch.Store(epoch)
+	guildPlayer.activePlaybackInvocationID = invocationID
+	guildPlayer.configureVoiceRecovery(2)
+	recoveryCtx, admitted := guildPlayer.beginVoiceRecovery()
+	if !admitted {
+		t.Fatal("failed to admit recovery")
+	}
+	saved, gotChannel, _, detached := guildPlayer.detachVoiceForRecovery(recoveryCtx)
+	if !detached || saved != oldItem {
+		t.Fatalf("detach result saved=%p detached=%t, want original item", saved, detached)
+	}
+	if gotChannel != channelID {
+		t.Fatalf("detached channel = %q, want %q", gotChannel, channelID)
+	}
+	wantOffset := position - time.Duration(cap(vc.OpusSend))*20*time.Millisecond - time.Second
+	if saved.RecoveryOffset != wantOffset {
+		t.Fatalf("recovery offset = %s, want position - full send buffer - 1s = %s", saved.RecoveryOffset, wantOffset)
+	}
+	if saved.RecoveryOffset >= position {
+		t.Fatalf("recovery offset %s is not rewound from estimate %s", saved.RecoveryOffset, position)
+	}
+
+	recoveredVC := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 50)}
+	if !guildPlayer.commitVoiceRecovery(recoveryCtx, recoveredVC, saved) {
+		t.Fatal("commitVoiceRecovery failed")
+	}
+	queue.Mutex.Lock()
+	if len(queue.Items) == 0 {
+		queue.Mutex.Unlock()
+		t.Fatal("recovered song was not queued")
+	}
+	fresh := queue.Items[0]
+	queue.Mutex.Unlock()
+	if fresh == oldItem {
+		t.Fatal("recovery reused old queue item")
+	}
+	if fresh.RecoveryOffset != wantOffset {
+		t.Fatalf("fresh item offset = %s, want %s", fresh.RecoveryOffset, wantOffset)
+	}
+	if fresh.Video.VideoID != oldItem.Video.VideoID {
+		t.Fatalf("fresh item video ID = %q, want %q", fresh.Video.VideoID, oldItem.Video.VideoID)
+	}
+}
+
+func TestRecoverySeekFailureRetriesAtZeroOffsetEvenNearRetryLimit(t *testing.T) {
+	ffmpegDir := t.TempDir()
+	argsPath := filepath.Join(ffmpegDir, "args.txt")
+	ffmpegPath := filepath.Join(ffmpegDir, "ffmpeg")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"FFMPEG_ARGS_PATH\"\nhead -c 3840 /dev/zero\n"
+	script = strings.ReplaceAll(script, "FFMPEG_ARGS_PATH", argsPath)
+	if err := os.WriteFile(ffmpegPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", ffmpegDir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("PATH", oldPath) })
+
+	item := &GuildQueueItem{
+		Video:          youtube.VideoResponse{VideoID: "seek-retry", Title: "seek-retry"},
+		Stream:         &youtube.YoutubeStream{StreamURL: "fake://stream", VideoID: "seek-retry"},
+		RecoveryOffset: 30 * time.Second,
+		LoadAttempts:   2,
+		MaxAttempts:    3,
+		streamReady:    make(chan struct{}),
+	}
+	close(item.streamReady)
+	loader := audio.NewLoader()
+	p := &GuildPlayer{
+		Queue:             &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 2)},
+		Loader:            loader,
+		playbackState:     newPlaybackState(),
+		loadListenerStop:  make(chan struct{}),
+		playbackLoads:     map[uint64]*GuildQueueItem{1: item},
+		playbackItemLoads: map[*GuildQueueItem]uint64{item: 1},
+	}
+	p.playbackState.SetCurrent(SongInfo{VideoID: "already-playing"})
+	const epoch uint64 = 5
+	p.playbackEpoch.Store(epoch)
+	p.listenForLoadEvents()
+	defer close(p.loadListenerStop)
+	failure := errors.New("recovery seek could not be verified")
+	videoID := item.Video.VideoID
+	loader.Notifications <- audio.PlaybackNotification{PlaybackEpoch: epoch, LoadRequestID: 1, Event: audio.PlaybackLoadError, VideoID: &videoID, Error: &failure}
+
+	deadline := time.After(10 * time.Second)
+	for {
+		p.playbackEventsMu.Lock()
+		loaded := item.LoadResult != nil
+		offset, attempts := item.RecoveryOffset, item.LoadAttempts
+		p.playbackEventsMu.Unlock()
+		if loaded {
+			if offset != 0 {
+				t.Fatalf("retry retained offset %s after non-403 seek failure", offset)
+			}
+			if attempts != 1 {
+				t.Fatalf("attempt counter = %d, want reserved zero-offset attempt 1 after exhausted retry budget", attempts)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for zero-offset retry to load")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), "-ss") {
+		t.Fatalf("zero-offset fallback unexpectedly supplied -ss: %q", args)
+	}
+}
+
+func TestRecovery403RefreshPreservesOffsetForRetriedLoad(t *testing.T) {
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "ffmpeg-args.txt")
+	ytDlp := filepath.Join(dir, "yt-dlp")
+	ffmpeg := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(ytDlp, []byte("#!/bin/sh\necho 'https://refreshed.example/audio'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"ARGS_PATH\"\nhead -c 3840 /dev/zero\n"
+	script = strings.ReplaceAll(script, "ARGS_PATH", argsPath)
+	if err := os.WriteFile(ffmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", dir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("PATH", oldPath) })
+
+	item := &GuildQueueItem{Video: youtube.VideoResponse{VideoID: "same-song", Title: "same-song"}, Stream: &youtube.YoutubeStream{StreamURL: "https://expired.example/audio"}, RecoveryOffset: 30 * time.Second, MaxAttempts: 3, streamReady: make(chan struct{})}
+	close(item.streamReady)
+	loader := audio.NewLoader()
+	p := &GuildPlayer{Queue: &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 2)}, Loader: loader, playbackState: newPlaybackState(), loadListenerStop: make(chan struct{}), playbackLoads: map[uint64]*GuildQueueItem{1: item}, playbackItemLoads: map[*GuildQueueItem]uint64{item: 1}}
+	p.playbackState.SetCurrent(SongInfo{VideoID: "currently-playing"})
+	const epoch uint64 = 6
+	p.playbackEpoch.Store(epoch)
+	p.listenForLoadEvents()
+	defer close(p.loadListenerStop)
+	failure := errors.New("403 Forbidden")
+	videoID := item.Video.VideoID
+	loader.Notifications <- audio.PlaybackNotification{PlaybackEpoch: epoch, LoadRequestID: 1, Event: audio.PlaybackLoadError, VideoID: &videoID, Error: &failure}
+
+	deadline := time.After(10 * time.Second)
+	for {
+		p.playbackEventsMu.Lock()
+		loaded := item.LoadResult != nil
+		offset := item.RecoveryOffset
+		p.playbackEventsMu.Unlock()
+		if loaded {
+			if offset != 30*time.Second {
+				t.Fatalf("403 retry changed recovery offset to %s", offset)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for refreshed 403 retry")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args), "-ss\n30.000\n") {
+		t.Fatalf("403 retry did not preserve seek offset, ffmpeg args: %q", args)
+	}
+	if item.Stream == nil || item.Stream.StreamURL != "https://refreshed.example/audio" {
+		t.Fatalf("stream URL was not refreshed: %+v", item.Stream)
 	}
 }
