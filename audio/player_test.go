@@ -1810,3 +1810,126 @@ func TestNotifyStopSilencedReturnsOnFullNotificationsBuffer(t *testing.T) {
 		t.Fatal("notifyStopSilenced wedged indefinitely on a full Notifications buffer")
 	}
 }
+
+func TestRecoveryPositionRetainsSuccessfulSendAfterPlayerExitAndChecksIdentity(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	const start = 42 * time.Second
+	data := &LoadResult{ffmpegOut: io.NopCloser(bytes.NewReader(toneStereoPCM(960, eofTestMusicAmplitude, eofTestMusicFreqHz))), VideoID: "song", Title: "song", Duration: 90 * time.Second, StartOffset: start}
+	vc, collect := newCapturingVoiceConnection(4)
+	const epoch uint64 = 77
+	done := make(chan error, 1)
+	go func() { done <- p.PlayWithEpoch(context.Background(), data, vc, epoch) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("PlayWithEpoch: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PlayWithEpoch did not finish")
+	}
+	collect()
+
+	position, ok := p.RecoveryPosition(epoch, p.recoveryInvocationID, "song")
+	if !ok {
+		t.Fatal("RecoveryPosition rejected the completed song invocation")
+	}
+	if position < start+20*time.Millisecond || position > start+40*time.Millisecond {
+		t.Fatalf("send-queue position = %s, want start offset plus one successful 20ms frame", position)
+	}
+	if _, ok := p.RecoveryPosition(epoch-1, p.recoveryInvocationID, "song"); ok {
+		t.Fatal("RecoveryPosition accepted stale epoch")
+	}
+	if _, ok := p.RecoveryPosition(epoch, p.recoveryInvocationID, "other-song"); ok {
+		t.Fatal("RecoveryPosition accepted a different video")
+	}
+	if _, ok := p.RecoveryPosition(epoch, p.recoveryInvocationID+1, "song"); ok {
+		t.Fatal("RecoveryPosition accepted a stale same-video invocation")
+	}
+}
+
+func TestRecoveryPositionDoesNotAdvanceWhenFirstSendFails(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	const start = 42 * time.Second
+	data := &LoadResult{ffmpegOut: io.NopCloser(bytes.NewReader(toneStereoPCM(960, eofTestMusicAmplitude, eofTestMusicFreqHz))), VideoID: "song", Title: "song", Duration: time.Minute, StartOffset: start}
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte)}
+	close(vc.OpusSend)
+	const epoch uint64 = 78
+	done := make(chan error, 1)
+	go func() { done <- p.PlayWithEpoch(context.Background(), data, vc, epoch) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PlayWithEpoch did not exit after failed send")
+	}
+	position, ok := p.RecoveryPosition(epoch, p.recoveryInvocationID, "song")
+	if !ok {
+		t.Fatal("RecoveryPosition rejected failed song invocation")
+	}
+	if position != start {
+		t.Fatalf("position = %s after failed send, want unchanged start offset %s", position, start)
+	}
+}
+
+func TestAnnouncementDoesNotReplaceSongRecoveryInvocationWatermark(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	vc, collect := newCapturingVoiceConnection(32)
+	const epoch uint64 = 88
+	data := &LoadResult{ffmpegOut: io.NopCloser(bytes.NewReader(toneStereoPCM(960, eofTestMusicAmplitude, eofTestMusicFreqHz))), VideoID: "same-video", Title: "song", Duration: time.Minute}
+	done := make(chan error, 1)
+	go func() { done <- p.PlayWithEpoch(context.Background(), data, vc, epoch) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("PlayWithEpoch: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("song playback did not finish")
+	}
+	collect()
+	var songInvocation uint64
+	for {
+		select {
+		case event := <-p.Notifications:
+			if event.Event == PlaybackStarted {
+				songInvocation = event.PlaybackInvocationID
+			}
+		default:
+			goto songEventsDrained
+		}
+	}
+songEventsDrained:
+	if songInvocation == 0 {
+		t.Fatal("song invocation watermark missing")
+	}
+	before, ok := p.RecoveryPosition(epoch, songInvocation, "same-video")
+	if !ok {
+		t.Fatal("song recovery position unavailable before announcement")
+	}
+
+	// This fixture has no Discord voice websocket, so the announcement cannot
+	// begin sending. The call still exercises the announcement invocation's
+	// setup/cleanup path; it must not overwrite the saved song watermark.
+	announcement := &TTSPlayback{Samples: make([]int16, 960*2)}
+	if err := p.PlayAnnouncementWithEpoch(context.Background(), announcement, vc, epoch); err == nil {
+		t.Fatal("expected the websocket-less fixture to reject announcement startup")
+	}
+	after, ok := p.RecoveryPosition(epoch, songInvocation, "same-video")
+	if !ok {
+		t.Fatal("announcement replaced the song invocation watermark")
+	}
+	if after != before {
+		t.Fatalf("announcement changed song position from %s to %s", before, after)
+	}
+	if _, ok := p.RecoveryPosition(epoch, songInvocation+1, "same-video"); ok {
+		t.Fatal("announcement watermark was accepted as a song invocation")
+	}
+}

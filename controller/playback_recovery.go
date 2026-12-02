@@ -73,7 +73,11 @@ func (p *GuildPlayer) startTaggedLoad(parent context.Context, item *GuildQueueIt
 	id := p.playbackLoadSequence
 	p.playbackLoads[id] = item
 	p.playbackItemLoads[item] = id
-	job := audio.LoadJob{URL: item.Stream.StreamURL, VideoID: item.Video.VideoID, Title: item.Video.Title, Duration: item.Video.Duration, PlaybackEpoch: p.playbackEpoch.Load(), LoadRequestID: id}
+	duration := item.Video.Duration
+	if item.ProbedDuration > 0 {
+		duration = item.ProbedDuration
+	}
+	job := audio.LoadJob{URL: item.Stream.StreamURL, VideoID: item.Video.VideoID, Title: item.Video.Title, Duration: duration, StartOffset: item.RecoveryOffset, PlaybackEpoch: p.playbackEpoch.Load(), LoadRequestID: id}
 	p.playbackLoadsMu.Unlock()
 	go func() { defer cancel(); p.Loader.Load(ctx, job) }()
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type LoadJob struct {
 	VideoID       string
 	Title         string
 	Duration      time.Duration
+	StartOffset   time.Duration
 }
 
 type LoadResult struct {
@@ -38,6 +40,7 @@ type LoadResult struct {
 	Title         string
 	Error         *error
 	Duration      time.Duration
+	StartOffset   time.Duration
 }
 
 func NewLoader() *Loader {
@@ -100,14 +103,19 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 	// - Go 1.24+ GC handles ~55MB allocations well without noticeable pauses
 	// - Simpler player.go code with binary.Read()
 
-	ffmpeg := exec.CommandContext(ctx, "ffmpeg",
-		"-i", job.URL,
+	args := []string{}
+	if job.StartOffset > 0 {
+		args = append(args, "-ss", strconv.FormatFloat(job.StartOffset.Seconds(), 'f', 3, 64))
+	}
+	args = append(args, "-i", job.URL)
+	args = append(args,
 		"-f", "s16le",
 		"-ar", "48000",
 		"-ac", "2",
 		"-af", "aresample=48000",
 		"-loglevel", "error",
 		"pipe:1")
+	ffmpeg := exec.CommandContext(ctx, "ffmpeg", args...)
 
 	var stderr bytes.Buffer
 	ffmpeg.Stderr = &stderr
@@ -261,6 +269,11 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		bytesPerSecond := uint64(48000 * 2 * 2) // sampleRate * bytesPerSample * channels
 		durationNs := (bytesLoaded * 1000000000) / bytesPerSecond
 		duration := time.Duration(durationNs).Round(time.Second)
+		if job.StartOffset > 0 && job.Duration > 0 && (duration < job.Duration-job.StartOffset-3*time.Second || duration > job.Duration-job.StartOffset+3*time.Second) {
+			detailedErr := errors.New("recovery seek could not be verified")
+			l.Notifications <- PlaybackNotification{PlaybackEpoch: job.PlaybackEpoch, LoadRequestID: job.LoadRequestID, Event: PlaybackLoadError, VideoID: &job.VideoID, Error: &detailedErr}
+			return
+		}
 
 		output := io.NopCloser(bytes.NewReader(res.buf.Bytes()))
 		l.Notifications <- PlaybackNotification{
@@ -274,7 +287,8 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 				ffmpegOut:     output,
 				VideoID:       job.VideoID,
 				Title:         job.Title,
-				Duration:      duration,
+				Duration:      duration + job.StartOffset,
+				StartOffset:   job.StartOffset,
 			},
 		}
 		log.Tracef("sent loaded event for %s", job.VideoID)

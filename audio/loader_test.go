@@ -2,6 +2,9 @@ package audio
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -182,5 +185,121 @@ func TestLoaderNotificationsChannelBuffered(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 			t.Fatalf("Notifications channel blocked at %d - insufficient buffer", i)
 		}
+	}
+}
+
+func installFakeFFmpeg(t *testing.T, bytesToWrite string) (argsPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	argsPath = filepath.Join(dir, "args.txt")
+	binary := filepath.Join(dir, "ffmpeg")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FFMPEG_ARGS_FILE\"\nhead -c \"$FFMPEG_BYTES\" /dev/zero\n"
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath, _ := os.LookupEnv("PATH")
+	oldArgs, hadArgs := os.LookupEnv("FFMPEG_ARGS_FILE")
+	oldBytes, hadBytes := os.LookupEnv("FFMPEG_BYTES")
+	if err := os.Setenv("PATH", dir+string(os.PathListSeparator)+oldPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Setenv("FFMPEG_ARGS_FILE", argsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Setenv("FFMPEG_BYTES", bytesToWrite); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Setenv("PATH", oldPath)
+		if hadArgs {
+			_ = os.Setenv("FFMPEG_ARGS_FILE", oldArgs)
+		} else {
+			_ = os.Unsetenv("FFMPEG_ARGS_FILE")
+		}
+		if hadBytes {
+			_ = os.Setenv("FFMPEG_BYTES", oldBytes)
+		} else {
+			_ = os.Unsetenv("FFMPEG_BYTES")
+		}
+	})
+	return argsPath
+}
+
+func readTerminalLoaderNotification(t *testing.T, loader *Loader) PlaybackNotification {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case notification := <-loader.Notifications:
+			if notification.Event == PlaybackLoaded || notification.Event == PlaybackLoadError {
+				return notification
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for terminal loader notification")
+		}
+	}
+}
+
+func TestLoaderRecoverySeekUsesInputSeekAndVerifiesLongRemainingAudio(t *testing.T) {
+	argsPath := installFakeFFmpeg(t, "11520000") // exactly 60 seconds of 48kHz stereo s16le PCM
+	loader := NewLoader()
+	const offset = 60 * time.Second
+	loader.Load(context.Background(), LoadJob{URL: "https://example.invalid/audio", VideoID: "song", Title: "song", Duration: 120 * time.Second, StartOffset: offset})
+	notification := readTerminalLoaderNotification(t, loader)
+	if notification.Event != PlaybackLoaded {
+		t.Fatalf("event = %s, want PlaybackLoaded (error: %v)", notification.Event, notification.Error)
+	}
+	if notification.LoadResult.StartOffset != offset {
+		t.Fatalf("load result offset = %s, want %s", notification.LoadResult.StartOffset, offset)
+	}
+	if notification.LoadResult.Duration != 120*time.Second {
+		t.Fatalf("verified total duration = %s, want 2m", notification.LoadResult.Duration)
+	}
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Fields(string(args))
+	ss, input := -1, -1
+	for i, arg := range parts {
+		if arg == "-ss" {
+			ss = i
+		}
+		if arg == "-i" {
+			input = i
+		}
+	}
+	if ss < 0 || input < 0 || ss > input {
+		t.Fatalf("expected input-side seek before -i, args were %q", parts)
+	}
+	if ss+1 >= len(parts) || parts[ss+1] != "60.000" {
+		t.Fatalf("seek argument = %v, want -ss 60.000", parts)
+	}
+}
+
+func TestLoaderRecoverySeekRejectsUnseekableOrShortOutput(t *testing.T) {
+	for _, tc := range []struct{ name, bytes string }{
+		{name: "short decoded duration", bytes: "192000"}, // 1s, far shorter than expected 60s remainder
+		{name: "ffmpeg failure", bytes: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			argsPath := installFakeFFmpeg(t, tc.bytes)
+			if tc.name == "ffmpeg failure" {
+				binary := filepath.Join(filepath.Dir(argsPath), "ffmpeg")
+				if err := os.WriteFile(binary, []byte("#!/bin/sh\necho 'invalid seek' >&2\nexit 1\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			loader := NewLoader()
+			loader.Load(context.Background(), LoadJob{URL: "https://example.invalid/audio", VideoID: "song", Duration: 120 * time.Second, StartOffset: 60 * time.Second})
+			notification := readTerminalLoaderNotification(t, loader)
+			if notification.Event != PlaybackLoadError {
+				t.Fatalf("event = %s, want PlaybackLoadError", notification.Event)
+			}
+			if notification.Error == nil || *notification.Error == nil {
+				t.Fatal("expected a seek verification/load error")
+			}
+		})
 	}
 }
