@@ -10,6 +10,7 @@ const (
 	PlaybackStarted      PlaybackNotificationType = "started"
 	PlaybackPaused       PlaybackNotificationType = "paused"
 	PlaybackResumed      PlaybackNotificationType = "resumed"
+	PlaybackSilenced     PlaybackNotificationType = "silenced"
 	PlaybackCompleted    PlaybackNotificationType = "completed"
 	PlaybackStopped      PlaybackNotificationType = "stopped"
 	PlaybackError        PlaybackNotificationType = "error"
@@ -17,10 +18,11 @@ const (
 )
 
 type PlaybackNotification struct {
-	PlaybackEpoch uint64
-	LoadRequestID uint64
-	Error         *error
-	VideoID       *string
-	Event         PlaybackNotificationType
-	LoadResult    *LoadResult
+	PlaybackEpoch        uint64
+	PlaybackInvocationID uint64
+	LoadRequestID        uint64
+	Error                *error
+	VideoID              *string
+	Event                PlaybackNotificationType
+	LoadResult           *LoadResult
 }

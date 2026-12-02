@@ -68,9 +68,17 @@ func (manager *Manager) handlePause(ctx context.Context, interaction *Interactio
 		}
 	}
 
-	go player.Player.Pause(ctx)
-
-	// Generate DJ response with a tight deadline so we never blow Discord's 3s interaction limit
+	if !player.Player.Pause(ctx) {
+		hint := manager.Hints.ShowIfApplicable(interaction.GuildID)
+		return Response{
+			Type: 4,
+			Data: ResponseData{
+				Content: "Can't pause right now. Try again once a song is playing." + hint,
+			},
+		}
+	}
+	// Generate the same friendly DJ reply as before, with a tight deadline so
+	// the Discord interaction response remains within its acknowledgement window.
 	djCtx, djCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer djCancel()
 	djResponse := helpers.GenerateDJResponse(djCtx, "pause")
@@ -99,9 +107,15 @@ func (manager *Manager) handleResume(ctx context.Context, interaction *Interacti
 		}
 	}
 
-	go player.Player.Resume(ctx)
-
-	// Generate DJ response with a tight deadline so we never blow Discord's 3s interaction limit
+	if !player.Player.Resume(ctx) {
+		hint := manager.Hints.ShowIfApplicable(interaction.GuildID)
+		return Response{
+			Type: 4,
+			Data: ResponseData{
+				Content: "Can't resume right now. Try again once a song is playing." + hint,
+			},
+		}
+	}
 	djCtx, djCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer djCancel()
 	djResponse := helpers.GenerateDJResponse(djCtx, "resume")
