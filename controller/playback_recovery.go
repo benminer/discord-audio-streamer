@@ -63,6 +63,8 @@ func (p *GuildPlayer) contextForPlaybackEpoch(parent context.Context) (context.C
 // contexts even if they were still waiting for the audio mutex.
 func (p *GuildPlayer) invalidatePlaybackEpochLocked() {
 	p.playbackRecovering.Store(true)
+	p.idleAdvanceItem = nil
+	p.idleAdvanceEpoch = 0
 	p.playbackLoadsMu.Lock()
 	p.playbackEpoch.Add(1)
 	if p.playbackEpochCancel != nil {
@@ -149,6 +151,10 @@ func (p *GuildPlayer) loadNextForEpoch(epoch uint64) { p.prepareNextForEpoch(epo
 
 // Waiting for a command's URL must not block recovery's transition lock.
 func (p *GuildPlayer) prepareNextForEpoch(epoch uint64, play bool) {
+	p.prepareNextForEpochInternal(epoch, play, false)
+}
+
+func (p *GuildPlayer) prepareNextForEpochInternal(epoch uint64, play, requireIdle bool) {
 	if p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch {
 		return
 	}
@@ -159,7 +165,23 @@ func (p *GuildPlayer) prepareNextForEpoch(epoch uint64, play bool) {
 	ready := next != nil && next.WaitForStreamURL()
 	p.playbackEventsMu.Lock()
 	defer p.playbackEventsMu.Unlock()
-	if p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch || p.GetNext() != next {
+	if p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch {
+		return
+	}
+	if p.GetNext() != next {
+		if requireIdle && p.idleAdvanceItem == next && p.idleAdvanceEpoch == epoch {
+			p.idleAdvanceItem = nil
+		}
+		return
+	}
+	if requireIdle && p.idleAdvanceItem != nil && p.idleAdvanceItem != next {
+		p.idleAdvanceItem = nil
+		return
+	}
+	if requireIdle && next != nil {
+		p.idleAdvanceItem, p.idleAdvanceEpoch = next, epoch
+	}
+	if requireIdle && (p.playbackState == nil || p.Player == nil || p.playbackState.Current() != nil || p.Player.IsPlaying() || p.activePlaybackData != nil) {
 		return
 	}
 	if next == nil {
@@ -171,9 +193,11 @@ func (p *GuildPlayer) prepareNextForEpoch(epoch uint64, play bool) {
 	if !ready {
 		select {
 		case <-next.streamReady:
-			p.removeItemByVideoID(next.Video.VideoID)
-			if play {
-				go p.playNextForEpoch(epoch)
+			if p.removeHeadIfSame(next) && play {
+				if requireIdle {
+					p.idleAdvanceItem = nil
+				}
+				go p.prepareNextForEpochInternal(epoch, true, requireIdle)
 			}
 		default:
 		}
@@ -182,7 +206,11 @@ func (p *GuildPlayer) prepareNextForEpoch(epoch uint64, play bool) {
 	if next.LoadResult == nil {
 		p.startTaggedLoad(next.Context, next)
 	} else if play {
-		go p.play(next.Context, next.LoadResult)
+		if requireIdle {
+			go p.playWithIdleGuard(next.Context, next.LoadResult, next)
+		} else {
+			go p.play(next.Context, next.LoadResult)
+		}
 	}
 }
 
