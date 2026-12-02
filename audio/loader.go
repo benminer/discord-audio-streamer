@@ -15,11 +15,12 @@ import (
 )
 
 type Loader struct {
-	mutex         sync.Mutex
-	completed     chan bool
-	Notifications chan PlaybackNotification
-	canceled      chan bool
-	logger        *log.Entry
+	mutex               sync.Mutex
+	completed           chan bool
+	Notifications       chan PlaybackNotification
+	canceled            chan bool
+	logger              *log.Entry
+	loadTimeoutOverride time.Duration // zero uses the production duration-based timeout
 }
 
 type LoadJob struct {
@@ -184,6 +185,9 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 			scaled = 30 * time.Minute
 		}
 		loadTimeout = scaled
+	}
+	if l.loadTimeoutOverride > 0 {
+		loadTimeout = l.loadTimeoutOverride
 	}
 
 	// Wait for FFmpeg to complete, handle cancellation or timeout
