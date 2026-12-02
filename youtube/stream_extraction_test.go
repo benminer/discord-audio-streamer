@@ -34,6 +34,7 @@ import (
 //   - "hang-*"   -> sleeps 60s (expected to be killed via ctx cancellation).
 //   - "slow-N-*" -> sleeps N seconds, then succeeds.
 //   - anything else -> succeeds immediately.
+//
 // On success it prints exactly the fake stream URL to stdout (GetVideoStream
 // treats the entire trimmed combined output as the URL).
 //
