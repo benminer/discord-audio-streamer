@@ -116,6 +116,7 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		"-loglevel", "error",
 		"pipe:1")
 	ffmpeg := exec.CommandContext(ctx, "ffmpeg", args...)
+	ffmpeg.WaitDelay = time.Second
 
 	var stderr bytes.Buffer
 	ffmpeg.Stderr = &stderr
@@ -217,18 +218,15 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 	case res := <-done:
 		// Check for copy errors
 		if res.err != nil {
-			errMsg := "failed to read ffmpeg output: " + res.err.Error()
-			if stderr.Len() > 0 {
-				errMsg += " | ffmpeg stderr: " + stderr.String()
+			if ffmpeg.Process != nil {
+				_ = ffmpeg.Process.Kill()
+				_ = ffmpeg.Wait()
 			}
+			errMsg := "failed to read ffmpeg output: " + res.err.Error() + ffmpegErrorClass(stderr.Bytes())
 			detailedErr := errors.New(errMsg)
 			log.Errorf("error loading %s: %v", job.VideoID, detailedErr)
 			sentry.CaptureException(detailedErr)
 			span.Status = sentry.SpanStatusInternalError
-			if ffmpeg.Process != nil {
-				ffmpeg.Process.Kill()
-				ffmpeg.Wait() // Reap zombie process
-			}
 			l.Notifications <- PlaybackNotification{
 				PlaybackEpoch: job.PlaybackEpoch,
 				LoadRequestID: job.LoadRequestID,
@@ -240,11 +238,9 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		}
 
 		// Wait for FFmpeg to exit and check for errors
-		if err := ffmpeg.Wait(); err != nil {
+		if err := ffmpeg.Wait(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 			errMsg := "ffmpeg exited with error: " + err.Error()
-			if stderr.Len() > 0 {
-				errMsg += " | ffmpeg stderr: " + stderr.String()
-			}
+			errMsg += ffmpegErrorClass(stderr.Bytes())
 			detailedErr := errors.New(errMsg)
 			log.Errorf("error loading %s: %v", job.VideoID, detailedErr)
 			sentry.CaptureException(detailedErr)
@@ -295,18 +291,15 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		return
 
 	case <-time.After(loadTimeout):
-		errMsg := "ffmpeg timed out after " + loadTimeout.Round(time.Second).String()
-		if stderr.Len() > 0 {
-			errMsg += " | ffmpeg stderr: " + stderr.String()
+		if ffmpeg.Process != nil {
+			_ = ffmpeg.Process.Kill()
+			_ = ffmpeg.Wait() // Reap process and finish copying stderr.
 		}
+		errMsg := "ffmpeg timed out after " + loadTimeout.Round(time.Second).String() + ffmpegErrorClass(stderr.Bytes())
 		detailedErr := errors.New(errMsg)
 		log.Errorf("ffmpeg timed out for %s: %v", job.VideoID, detailedErr)
 		sentry.CaptureException(detailedErr)
 		span.Status = sentry.SpanStatusDeadlineExceeded
-		if ffmpeg.Process != nil {
-			ffmpeg.Process.Kill()
-			ffmpeg.Wait() // Reap zombie process
-		}
 		// Drain the done channel to let the goroutine exit cleanly
 		go func() { <-done }()
 		l.Notifications <- PlaybackNotification{
@@ -318,6 +311,27 @@ func (l *Loader) Load(ctx context.Context, job LoadJob) {
 		}
 		return
 	}
+}
+
+// FFmpeg stderr can contain signed stream URLs. Keep only the classification
+// needed by recovery, after Wait has finished the stderr writer.
+func ffmpegErrorClass(stderr []byte) string {
+	for _, category := range []struct{ match, label string }{
+		{"403 Forbidden", "403 Forbidden"},
+		{"Server returned 404", "HTTP 404"},
+		{"404 Not Found", "HTTP 404"},
+		{"Server returned 5", "HTTP 5xx"},
+		{"Invalid data found when processing input", "invalid input data"},
+		{"Connection timed out", "connection timeout"},
+		{"Connection reset by peer", "connection reset"},
+		{"moov atom not found", "incomplete MP4"},
+		{"Protocol not found", "unsupported protocol"},
+	} {
+		if bytes.Contains(stderr, []byte(category.match)) {
+			return " | " + category.label
+		}
+	}
+	return ""
 }
 
 func (l *Loader) Cancel() {
