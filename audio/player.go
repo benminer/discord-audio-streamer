@@ -35,6 +35,10 @@ type Player struct {
 	volume            atomic.Int32
 	fadeOutRemaining  atomic.Int32
 	mutex             sync.Mutex
+	activeMu          sync.Mutex
+	activeDone        chan struct{}
+	stopSignal        chan struct{}
+	activeEpoch       uint64
 	playbackStartTime time.Time
 	playbackPosition  atomic.Int64 // microseconds
 	silenceBuffer     []int16      // Pre-allocated for pause loop
@@ -79,6 +83,10 @@ func NewPlayer() (*Player, error) {
 }
 
 func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *discordgo.VoiceConnection) error {
+	return p.PlayWithEpoch(ctx, data, voiceChannel, 0)
+}
+
+func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChannel *discordgo.VoiceConnection, epoch uint64) error {
 	// Start tracing span for the playback session
 	span := sentry.StartSpan(ctx, "audio.playback")
 	span.Description = "Audio playback session"
@@ -86,6 +94,18 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 	span.SetTag("title", data.Title)
 
 	p.mutex.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mutex.Unlock()
+		span.Finish()
+		return err
+	}
+	p.activeMu.Lock()
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	p.activeDone = done
+	p.stopSignal = stop
+	p.activeEpoch = epoch
+	p.activeMu.Unlock()
 
 	defer func() {
 		// Recover from send on closed channel (voice connection closed during playback)
@@ -96,11 +116,19 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 		p.playing.Store(false)
 		p.mutex.Unlock()
 		span.Finish()
+		p.activeMu.Lock()
+		close(done)
+		if p.activeDone == done {
+			p.activeDone = nil
+			p.stopSignal = nil
+		}
+		p.activeMu.Unlock()
 	}()
 
 	p.playing.Store(true)
 	p.stopping.Store(false)
 	p.paused.Store(false)
+	p.fadeOutRemaining.Store(0)
 	// Initialize position tracking
 	p.playbackStartTime = time.Now()
 	p.playbackPosition.Store(0)
@@ -108,8 +136,6 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 	buffer := make([]int16, 960*2)
 	rawBuf := make([]byte, 960*2*2)
 	opusBuffer := make([]byte, 960*4)
-	var pendingAnnounce *TTSPlayback
-	var announcePlayed bool
 	var frameCount uint64
 	var maxEncodeNanos int64
 
@@ -164,7 +190,8 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 			} else {
 				frame := make([]byte, encoded)
 				copy(frame, opusBuffer[:encoded])
-				if !safeSendOpus(voiceChannel, frame) {
+				if !safeSendOpusStop(voiceChannel, nil, ctx.Done(), frame) {
+					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
 			}
@@ -175,62 +202,6 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 			if p.stopping.Load() && p.fadeOutRemaining.Load() == 0 {
 				p.logger.Debug("Fade-out complete, stopping playback")
 				span.Status = sentry.SpanStatusCanceled
-				return nil
-			}
-
-			// If fade-out completed and we have an announcement, play TTS solo
-			if p.fadeOutRemaining.Load() == 0 && !announcePlayed && pendingAnnounce != nil {
-				announcePlayed = true
-				frameCount := 0
-				expectedFrames := pendingAnnounce.Remaining() / (20 * time.Millisecond)
-				p.logger.Debugf("Playing inline announcement: %d expected frames", expectedFrames)
-				ttsBuf := make([]int16, 960*2)
-				ttsOpus := make([]byte, 960*4)
-				ttsTicker := time.NewTicker(20 * time.Millisecond)
-				for pendingAnnounce.ReadFrame(ttsBuf) {
-					amplifySamples(ttsBuf, ttsVolumeBoost)
-					encoded, encErr := p.ttsEncoder.Encode(ttsBuf, ttsOpus)
-					if encErr != nil {
-						break
-					}
-					frame := make([]byte, encoded)
-					copy(frame, ttsOpus[:encoded])
-					if !safeSendOpus(voiceChannel, frame) {
-						break
-					}
-					frameCount++
-					<-ttsTicker.C
-				}
-				ttsTicker.Stop()
-				p.logger.Debugf("Inline announcement played %d/%d frames", frameCount, expectedFrames)
-				pendingAnnounce = nil
-				// Drain remaining audio silently to keep the voice pipeline flowing
-				// without playing music over the announcement.
-				silenceFrame := make([]int16, 960*2)
-				for {
-					_, err := io.ReadFull(data.ffmpegOut, rawBuf)
-					if err == io.EOF || err == io.ErrUnexpectedEOF {
-						break
-					}
-					if err != nil {
-						break
-					}
-					silenceEncoded, silErr := p.encoder.Encode(silenceFrame, opusBuffer)
-					if silErr == nil {
-						silFrame := make([]byte, silenceEncoded)
-						copy(silFrame, opusBuffer[:silenceEncoded])
-						if !safeSendOpus(voiceChannel, silFrame) {
-							break
-						}
-					}
-					time.Sleep(20 * time.Millisecond)
-				}
-				p.logger.Trace("Reached end of audio stream")
-				span.Status = sentry.SpanStatusOK
-				p.Notifications <- PlaybackNotification{
-					Event:   PlaybackCompleted,
-					VideoID: &data.VideoID,
-				}
 				return nil
 			}
 
@@ -264,12 +235,11 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 				p.logger.Warnf("Error encoding silence during pause: %v", err)
 				sentry.CaptureException(err)
 			} else {
-				if !safeSendOpus(voiceChannel, p.silenceOpus[:encoded]) {
-					p.logger.Debug("Pause loop exiting - voice connection lost")
-					p.Notifications <- PlaybackNotification{
-						Event:   PlaybackStopped,
-						VideoID: &data.VideoID,
+				if !safeSendOpusStop(voiceChannel, stop, ctx.Done(), p.silenceOpus[:encoded]) {
+					if p.stopping.Load() && ctx.Err() == nil {
+						continue
 					}
+					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
 			}
@@ -280,14 +250,34 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 
 		var attempts int
 		for attempts < 3 {
-			_, err := io.ReadFull(data.ffmpegOut, rawBuf)
+			n, err := io.ReadFull(data.ffmpegOut, rawBuf)
+			if err == io.ErrUnexpectedEOF && n > 0 {
+				// Keep the final partial PCM frame instead of dropping the song tail.
+				clear(rawBuf[n:])
+				err = nil
+			}
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				// Queue the transition only after all music frames; the voice sender
+				// preserves their order even when its channel is buffered.
+				if p.ttsConsumer != nil && !p.stopping.Load() {
+					if tts := p.ttsConsumer.ConsumeTTS(); tts != nil && !p.playTransition(ctx, tts, voiceChannel, stop) {
+						p.notifyVoiceFailure(ctx, epoch, data.VideoID)
+						return nil
+					}
+				}
+				// Do not signal playback complete while queued audio is still being
+				// transmitted; the listener turns Discord speaking off on completion.
+				if !waitForOpusDrain(ctx, stop, voiceChannel) {
+					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
+					return nil
+				}
 				p.logger.Trace("Reached end of audio stream")
 				span.Status = sentry.SpanStatusOK
-				p.Notifications <- PlaybackNotification{
-					Event:   PlaybackCompleted,
-					VideoID: &data.VideoID,
-				}
+				p.notify(ctx, stop, PlaybackNotification{
+					PlaybackEpoch: epoch,
+					Event:         PlaybackCompleted,
+					VideoID:       &data.VideoID,
+				})
 				return nil
 			}
 			if err != nil {
@@ -296,11 +286,12 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 				sentry.CaptureException(err)
 				if attempts == 3 {
 					span.Status = sentry.SpanStatusInternalError
-					p.Notifications <- PlaybackNotification{
-						Event:   PlaybackError,
-						VideoID: &data.VideoID,
-						Error:   &err,
-					}
+					p.notify(ctx, stop, PlaybackNotification{
+						PlaybackEpoch: epoch,
+						Event:         PlaybackError,
+						VideoID:       &data.VideoID,
+						Error:         &err,
+					})
 					return err
 				}
 				continue
@@ -310,10 +301,11 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 		binary.Decode(rawBuf, binary.LittleEndian, buffer)
 
 		if firstPacket {
-			p.Notifications <- PlaybackNotification{
-				Event:   PlaybackStarted,
-				VideoID: &data.VideoID,
-			}
+			p.notify(ctx, stop, PlaybackNotification{
+				PlaybackEpoch: epoch,
+				Event:         PlaybackStarted,
+				VideoID:       &data.VideoID,
+			})
 			firstPacket = false
 		}
 
@@ -331,39 +323,6 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 			}
 		}
 
-		// Trigger announcement when approaching end of song.
-		// Check the time window BEFORE consuming: ConsumeTTS() is destructive
-		// (read-and-clear), so we must only call it when we're ready to use
-		// the buffer. Otherwise the TTS is consumed early and lost.
-		if !announcePlayed && pendingAnnounce == nil && p.ttsConsumer != nil {
-			pos := p.GetPosition()
-			remaining := data.Duration - pos
-
-			// Log periodically (every ~10 seconds) so we can trace timing
-			if pos > 0 && pos%(10*time.Second) < 20*time.Millisecond {
-				p.logger.Debugf("[tts-check] duration=%s pos=%s remaining=%s hasTTS=%v",
-					data.Duration, pos, remaining, p.ttsConsumer.HasTTS())
-			}
-
-			if data.Duration > 3*time.Second && remaining <= 5*time.Second && remaining > -500*time.Millisecond {
-				tts := p.ttsConsumer.ConsumeTTS()
-				if tts != nil {
-					p.logger.Debug("[tts-check] Starting TTS crossfade")
-					pendingAnnounce = tts
-					p.fadeOutRemaining.Store(5)
-					continue
-				} else {
-					p.logger.Debug("[tts-check] In 5s window but ConsumeTTS returned nil")
-				}
-			}
-
-			// Log once when we pass the 5-second mark without triggering
-			if data.Duration > 3*time.Second && remaining <= 0 && !announcePlayed {
-				p.logger.Warnf("[tts-check] Song ended without TTS trigger: duration=%s pos=%s remaining=%s",
-					data.Duration, pos, remaining)
-			}
-		}
-
 		encStart := time.Now()
 		encoded, err := p.encoder.Encode(buffer, opusBuffer)
 		encNanos := time.Since(encStart).Nanoseconds()
@@ -373,11 +332,12 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 		if err != nil {
 			p.logger.Warnf("Error encoding to opus: %v", err)
 			sentry.CaptureException(err)
-			p.Notifications <- PlaybackNotification{
-				Event:   PlaybackError,
-				VideoID: &data.VideoID,
-				Error:   &err,
-			}
+			p.notify(ctx, stop, PlaybackNotification{
+				PlaybackEpoch: epoch,
+				Event:         PlaybackError,
+				VideoID:       &data.VideoID,
+				Error:         &err,
+			})
 			continue
 		}
 
@@ -398,15 +358,34 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 
 		frame := make([]byte, encoded)
 		copy(frame, opusBuffer[:encoded])
-		if !safeSendOpus(voiceChannel, frame) {
-			p.logger.Debug("Playback stopped - voice channel closed or completed")
-			span.Status = sentry.SpanStatusCanceled
-			p.Notifications <- PlaybackNotification{
-				Event:   PlaybackStopped,
-				VideoID: &data.VideoID,
+		if !safeSendOpusStop(voiceChannel, stop, ctx.Done(), frame) {
+			if p.stopping.Load() && ctx.Err() == nil {
+				// A user stop interrupts a blocked normal send so the next loop
+				// can transmit the existing five-frame fade.
+				continue
 			}
+			p.notifyVoiceFailure(ctx, epoch, data.VideoID)
+			span.Status = sentry.SpanStatusCanceled
 			return nil
 		}
+	}
+}
+
+// notifyVoiceFailure asks the controller to recover a dead voice sender, but
+// user stops and invalidated playback sessions must never initiate recovery.
+func (p *Player) notifyVoiceFailure(ctx context.Context, epoch uint64, videoID string) {
+	if p.stopping.Load() || ctx.Err() != nil {
+		return
+	}
+	p.notify(ctx, nil, PlaybackNotification{PlaybackEpoch: epoch, Event: PlaybackVoiceFailure, VideoID: &videoID})
+}
+
+// notify cannot strand playback when its consumer stops or recovery cancels it.
+func (p *Player) notify(ctx context.Context, stop <-chan struct{}, event PlaybackNotification) {
+	select {
+	case p.Notifications <- event:
+	case <-ctx.Done():
+	case <-stop:
 	}
 }
 
@@ -426,17 +405,91 @@ func amplifySamples(buf []int16, factor float64) {
 	}
 }
 
+// playTransition appends speech after the final music frame without discarding audio.
+func (p *Player) playTransition(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, stop <-chan struct{}) bool {
+	frameBuf := make([]int16, 960*2)
+	opusBuf := make([]byte, 960*4)
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for tts.ReadFrame(frameBuf) {
+		if p.stopping.Load() {
+			return false
+		}
+		amplifySamples(frameBuf, ttsVolumeBoost)
+		encoded, err := p.ttsEncoder.Encode(frameBuf, opusBuf)
+		if err != nil {
+			p.logger.Warnf("Error encoding transition: %v", err)
+			return false
+		}
+		frame := append([]byte(nil), opusBuf[:encoded]...)
+		if !safeSendOpusStop(vc, stop, ctx.Done(), frame) {
+			return false
+		}
+		<-ticker.C
+	}
+	return !p.stopping.Load()
+}
+
+// waitForOpusDrain keeps completion from cutting off buffered final frames.
+// It is bounded and cancelable if the voice sender has stopped draining.
+func waitForOpusDrain(ctx context.Context, stop <-chan struct{}, vc *discordgo.VoiceConnection) bool {
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-stop:
+			return false
+		case <-deadline.C:
+			return false
+		case <-ticker.C:
+			if len(vc.OpusSend) == 0 {
+				return true
+			}
+		}
+	}
+}
+
 // safeSendOpus sends opus data to the voice connection.
-// Returns false if the OpusSend channel is closed (voice disconnected),
-// which is recovered from the panic that a send on a closed channel causes.
-func safeSendOpus(vc *discordgo.VoiceConnection, data []byte) (sent bool) {
+// Returns false on a closed or stalled voice channel. A disconnected voice
+// sender can stop draining without closing OpusSend, so an unbounded send can
+// otherwise hold the player lock forever and prevent recovery.
+func safeSendOpus(vc *discordgo.VoiceConnection, data []byte) bool {
+	return safeSendOpusStop(vc, nil, nil, data)
+}
+
+func safeSendOpusStop(vc *discordgo.VoiceConnection, stop, canceled <-chan struct{}, data []byte) (sent bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			sent = false
 		}
 	}()
-	vc.OpusSend <- data
-	return true
+	// Cancellation prevents an obsolete invocation from sending another frame.
+	select {
+	case <-canceled:
+		return false
+	default:
+	}
+	select {
+	case vc.OpusSend <- data:
+		return true
+	default:
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case vc.OpusSend <- data:
+		return true
+	case <-timer.C:
+		return false
+	case <-stop:
+		return false
+	case <-canceled:
+		return false
+	}
 }
 
 func (p *Player) SetTTSConsumer(c TTSConsumer) {
@@ -444,32 +497,52 @@ func (p *Player) SetTTSConsumer(c TTSConsumer) {
 }
 
 func (p *Player) PlayAnnouncement(tts *TTSPlayback, vc *discordgo.VoiceConnection) error {
-	p.playing.Store(true)
-	defer p.playing.Store(false)
+	return p.PlayAnnouncementWithEpoch(context.Background(), tts, vc, 0)
+}
 
-	vc.Speaking(true)
-	defer vc.Speaking(false)
-	time.Sleep(50 * time.Millisecond)
-
-	frameBuf := make([]int16, 960*2)
-	opusBuf := make([]byte, 960*4)
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-
-	for tts.ReadFrame(frameBuf) {
-		amplifySamples(frameBuf, ttsVolumeBoost)
-		encoded, err := p.ttsEncoder.Encode(frameBuf, opusBuf)
-		if err != nil {
-			return err
-		}
-		frame := make([]byte, encoded)
-		copy(frame, opusBuf[:encoded])
-		if !safeSendOpus(vc, frame) {
-			return nil
-		}
-		<-ticker.C
+// PlayAnnouncementWithEpoch participates in the same playback lifetime as songs,
+// so recovery can cancel and wait for a standalone announcement too.
+func (p *Player) PlayAnnouncementWithEpoch(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, epoch uint64) error {
+	p.mutex.Lock()
+	if err := ctx.Err(); err != nil {
+		p.mutex.Unlock()
+		return err
 	}
-	return nil
+	p.activeMu.Lock()
+	done := make(chan struct{})
+	stop := make(chan struct{})
+	p.activeDone, p.stopSignal, p.activeEpoch = done, stop, epoch
+	p.activeMu.Unlock()
+	p.stopping.Store(false)
+	p.playing.Store(true)
+	defer func() {
+		vc.Speaking(false)
+		p.playing.Store(false)
+		p.mutex.Unlock()
+		p.activeMu.Lock()
+		close(done)
+		if p.activeDone == done {
+			p.activeDone = nil
+			p.stopSignal = nil
+		}
+		p.activeMu.Unlock()
+	}()
+	if err := vc.Speaking(true); err != nil {
+		return err
+	}
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stop:
+		return nil
+	}
+	if p.playTransition(ctx, tts, vc, stop) {
+		waitForOpusDrain(ctx, stop, vc)
+	}
+	return ctx.Err()
 }
 
 func (p *Player) Pause(ctx context.Context) {
@@ -480,8 +553,12 @@ func (p *Player) Pause(ctx context.Context) {
 	}
 	// Position tracking automatically freezes when paused (checked in Play loop)
 	p.paused.Store(true)
+	p.activeMu.Lock()
+	epoch := p.activeEpoch
+	p.activeMu.Unlock()
 	p.Notifications <- PlaybackNotification{
-		Event: PlaybackPaused,
+		PlaybackEpoch: epoch,
+		Event:         PlaybackPaused,
 	}
 }
 
@@ -491,14 +568,40 @@ func (p *Player) Resume(ctx context.Context) {
 	p.fadeOutRemaining.Store(0) // Cancel any ongoing fade-out
 	// Position tracking automatically resumes when unpaused (checked in Play loop)
 	p.paused.Store(false)
+	p.activeMu.Lock()
+	epoch := p.activeEpoch
+	p.activeMu.Unlock()
 	p.Notifications <- PlaybackNotification{
-		Event: PlaybackResumed,
+		PlaybackEpoch: epoch,
+		Event:         PlaybackResumed,
 	}
 }
 
 func (p *Player) Stop() {
 	p.logger.Info("Stopping playback - will fade out")
 	p.stopping.Store(true)
+	p.activeMu.Lock()
+	if p.stopSignal != nil {
+		close(p.stopSignal)
+		p.stopSignal = nil
+	}
+	p.activeMu.Unlock()
+}
+
+// WaitStopped waits until the active playback invocation has released its lock.
+func (p *Player) WaitStopped(ctx context.Context) error {
+	p.activeMu.Lock()
+	done := p.activeDone
+	p.activeMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p *Player) IsPlaying() bool {

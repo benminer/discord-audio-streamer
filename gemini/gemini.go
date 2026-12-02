@@ -645,14 +645,9 @@ func GenerateDJScript(ctx context.Context, sc DJScriptContext) string {
 	currentSong := cleanTitle(sc.CurrentSong)
 	nextSong := cleanTitle(sc.NextSong)
 
-	var roastStr string
+	var listenerContext string
 	if len(sc.VoiceChannelMembers) > 0 {
-		roastStr = fmt.Sprintf("\nPeople currently listening in voice: %s\n"+
-			"Pick ONE person at random and DESTROY them. Go for the throat. "+
-			"Roast their music taste, their life choices, why they're even here. "+
-			"Be ruthless. These are close friends who will laugh harder the meaner you get. "+
-			"Make the whole channel go \"OHHH\".\n",
-			strings.Join(sc.VoiceChannelMembers, ", "))
+		listenerContext = fmt.Sprintf("\nPeople listening: %s. Be friendly and avoid singling anyone out.\n", strings.Join(sc.VoiceChannelMembers, ", "))
 	}
 
 	var taskPrompt string
@@ -685,40 +680,36 @@ Next up: %s (%s)
 %s
 IMPORTANT: You MUST announce the songs using ONLY the exact titles and artist/channel provided above. Do not guess, substitute, or use your own knowledge about what artist or song this might be.
 
-Your task: Announce what just played and what's coming up next, and destroy someone in between.
-- You MUST say BOTH the song/artist that just played AND the song/artist coming up next
-- Never omit either name — they are the entire point of the announcement
-- If you know who queued a song, call them out by name and roast them for their pick
-- If both songs were queued by the same person, mention them once and make it hurt (e.g. "both inflicted on us by Ben, who apparently hates everyone here")
-- If there are listeners, pick one and absolutely demolish them
+Your task: In one brief, friendly sentence, introduce the next song and artist.
+Mention the previous song only if it fits naturally. Never mock a listener or their music choice.
 
-Now write your transition:`, currentSong, currentLabel, nextSong, nextLabel, recentHistoryBlock(sc.RecentHistory), radioStr, requesterStr, roastStr)
+Now write your transition:`, currentSong, currentLabel, nextSong, nextLabel, recentHistoryBlock(sc.RecentHistory), radioStr, requesterStr, listenerContext)
 	case AnnouncementIntro:
 		taskPrompt = fmt.Sprintf(`First song of the session: %s (%s)
 %s
 IMPORTANT: You MUST say the exact song title and artist/channel provided above. Do not guess or substitute.
 
-Your task: Introduce the first song of the session. Immediately establish dominance.
+Your task: Introduce the first song of the session warmly and briefly.
 - You MUST say the song/artist
-- If there are listeners, pick one and set the tone by destroying them right out the gate
+- Do not insult listeners.
 
-Now write your intro:`, nextSong, nextLabel, roastStr)
+Now write your intro:`, nextSong, nextLabel, listenerContext)
 	case AnnouncementQueueEmpty:
 		taskPrompt = fmt.Sprintf(`%s
-Your task: The queue just ran out. Blame someone. Hype up /radio mode as the way to keep the music going — it auto-queues songs based on what's been playing. Also mention /play or /queue for adding specific songs, but lead with radio.
-- If there are listeners, pick one and destroy them for being useless and not queuing anything. Make it personal.
+Your task: The queue ran out. Briefly mention /radio or /queue as a way to keep music playing.
+- Be friendly and do not blame listeners.
 
-Now write your announcement:`, roastStr)
+Now write your announcement:`, listenerContext)
 	case AnnouncementRadioStart:
 		taskPrompt = fmt.Sprintf(`%s
 Your task: Radio mode was just turned on. You're taking over as DJ.
 Announce that radio mode is on and introduce your first pick: %s (%s).
 Keep it brief and natural.
-- If there are listeners, pick one and let them know you're here now because clearly they couldn't handle it
+- Be friendly to listeners.
 
 IMPORTANT: You MUST say the exact song title and artist/channel provided above. Do not guess or substitute.
 
-Now write your announcement:`, roastStr, nextSong, nextLabel)
+Now write your announcement:`, listenerContext, nextSong, nextLabel)
 	default:
 		span.Status = sentry.SpanStatusInvalidArgument
 		return ""
