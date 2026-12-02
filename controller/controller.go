@@ -104,36 +104,37 @@ func (h *SongHistory) Len() int {
 }
 
 type GuildPlayer struct {
-	Discord              *discordgo.Session
-	DB                   *database.Database
-	GuildID              string
-	playbackState        *PlaybackState
-	Queue                *GuildQueue
-	VoiceChannelMutex    sync.RWMutex
-	VoiceChannelID       *string
-	VoiceJoinedAt        *time.Time
-	VoiceConnection      *discordgo.VoiceConnection
-	reconnectAttempts    int
-	maxReconnectAttempts int
-	voiceMonitorStop     chan struct{}
-	speakingSequence     atomic.Uint64
-	speakingSendMu       sync.Mutex // orders network effects without holding playbackEventsMu
-	nowPlayingUpdatesMu  sync.Mutex
-	playbackEventsMu     sync.Mutex // serializes event acceptance with recovery invalidation
-	playbackEpoch        atomic.Uint64
-	playbackRecovering   atomic.Bool
-	playbackLoadsMu      sync.Mutex // epoch context and exact load-request identities
-	playbackEpochCtx     context.Context
-	playbackEpochCancel  context.CancelFunc
-	playbackLoadSequence uint64
-	playbackLoads        map[uint64]*GuildQueueItem
-	playbackItemLoads    map[*GuildQueueItem]uint64
-	activePlaybackData   *audio.LoadResult
-	voiceLifecycleMu     sync.Mutex // protects monitor ownership and recovery admission/retries
-	voiceRecoveryCtx     context.Context
-	voiceRecoveryCancel  context.CancelFunc
-	voiceRecoveryActive  bool
-	voiceRecoveryEnabled bool
+	Discord                    *discordgo.Session
+	DB                         *database.Database
+	GuildID                    string
+	playbackState              *PlaybackState
+	Queue                      *GuildQueue
+	VoiceChannelMutex          sync.RWMutex
+	VoiceChannelID             *string
+	VoiceJoinedAt              *time.Time
+	VoiceConnection            *discordgo.VoiceConnection
+	reconnectAttempts          int
+	maxReconnectAttempts       int
+	voiceMonitorStop           chan struct{}
+	speakingSequence           atomic.Uint64
+	speakingSendMu             sync.Mutex // orders network effects without holding playbackEventsMu
+	nowPlayingUpdatesMu        sync.Mutex
+	playbackEventsMu           sync.Mutex // serializes event acceptance with recovery invalidation
+	playbackEpoch              atomic.Uint64
+	activePlaybackInvocationID uint64 // protected by playbackEventsMu; fences late player events
+	playbackRecovering         atomic.Bool
+	playbackLoadsMu            sync.Mutex // epoch context and exact load-request identities
+	playbackEpochCtx           context.Context
+	playbackEpochCancel        context.CancelFunc
+	playbackLoadSequence       uint64
+	playbackLoads              map[uint64]*GuildQueueItem
+	playbackItemLoads          map[*GuildQueueItem]uint64
+	activePlaybackData         *audio.LoadResult
+	voiceLifecycleMu           sync.Mutex // protects monitor ownership and recovery admission/retries
+	voiceRecoveryCtx           context.Context
+	voiceRecoveryCancel        context.CancelFunc
+	voiceRecoveryActive        bool
+	voiceRecoveryEnabled       bool
 	// voiceLifecycleGeneration changes whenever teardown or a user-directed join
 	// supersedes the current voice lifecycle. It lets network work finish without
 	// holding VoiceChannelMutex while preventing a stale result from publishing.
@@ -1166,6 +1167,14 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 					if p.playbackRecovering.Load() || event.PlaybackEpoch != p.playbackEpoch.Load() {
 						return
 					}
+					if event.PlaybackInvocationID != 0 {
+						if event.PlaybackInvocationID < p.activePlaybackInvocationID {
+							return
+						}
+						if event.PlaybackInvocationID > p.activePlaybackInvocationID {
+							p.activePlaybackInvocationID = event.PlaybackInvocationID
+						}
+					}
 					log.Tracef("Playback event: %s", event.Event)
 					videoID := event.VideoID
 					var queueItem *GuildQueueItem
@@ -1222,6 +1231,11 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 								}
 							}()
 						}
+					case audio.PlaybackSilenced:
+						// A stop fade sends audio after a pause, which can make Discord
+						// mark the bot speaking again. This terminal event is fenced by
+						// epoch and invocation, then ordered with other speaking intents.
+						p.queueSpeakingIntentLocked(false, event.PlaybackEpoch)
 					case audio.PlaybackStopped:
 						sentry.AddBreadcrumb(&sentry.Breadcrumb{
 							Category: "playback",

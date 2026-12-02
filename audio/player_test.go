@@ -1102,3 +1102,711 @@ func TestPlayWithEpochStampsNotifications(t *testing.T) {
 		t.Fatal("expected at least one notification (PlaybackStarted/PlaybackCompleted)")
 	}
 }
+
+// --- Pause / speaking-indicator regression tests ---
+//
+// Incident: pausing leaves Discord's green speaking indicator lit. The pause
+// loop keeps encoding and sending a silence frame every 20ms for as long as
+// the song stays paused — from Discord's perspective the bot never stops
+// talking, so the indicator never turns off. These tests pin the contract a
+// fix must satisfy: no continuous Opus traffic while paused, the song
+// position stays exactly where it was left, resuming actually resumes, and
+// Stop()/context-cancel while paused still unblocks Play() promptly.
+
+// pacedInfiniteReader streams full-size silent frames forever like
+// fakeInfiniteReader, but paces each read to roughly one 20ms frame
+// interval — matching how a real ffmpeg pipe delivers audio in real time.
+// Without this, Play()'s main (unpaused) send loop has no built-in pacing
+// of its own and will produce frames as fast as the CPU allows, which races
+// arbitrarily far ahead of wall-clock test assertions about "before" and
+// "after" pause. Each instance counts its own reads (reads is always
+// non-nil, created fresh per test) so a goroutine orphaned by one test
+// under heavy load can never pollute another test's read count.
+type pacedInfiniteReader struct {
+	reads *atomic.Int64
+}
+
+func (r pacedInfiniteReader) Read(p []byte) (int, error) {
+	r.reads.Add(1)
+	time.Sleep(15 * time.Millisecond)
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+func (pacedInfiniteReader) Close() error { return nil }
+
+// pauseTestLoadResult builds a LoadResult over an endless silent PCM stream
+// so Play() keeps running until the test stops it — standing in for a song
+// that is still mid-playback when Pause() is called. The returned counter
+// tracks reads from this specific LoadResult's stream only.
+func pauseTestLoadResult() (*LoadResult, *atomic.Int64) {
+	reads := &atomic.Int64{}
+	return &LoadResult{ffmpegOut: pacedInfiniteReader{reads: reads}, VideoID: "pause-test-video", Title: "t", Duration: time.Hour}, reads
+}
+
+// drainNotification waits for the given notification type, discarding any
+// earlier ones (e.g. PlaybackStarted) ahead of it — so Pause()/Resume()'s
+// synchronous send to Player.Notifications can never block the test, and
+// callers don't need to know exactly what else is already queued.
+func drainNotification(t *testing.T, p *Player, want PlaybackNotificationType) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case notif := <-p.Notifications:
+			if notif.Event == want {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("expected a %q notification, got none", want)
+		}
+	}
+}
+
+// startPausablePlay starts Play() over an endless stream and returns its
+// capturing voice connection, a function to collect frame-arrival
+// timestamps so far, a counter of reads from the underlying song stream,
+// and a cleanup that stops playback and waits for Play() to return.
+func startPausablePlay(t *testing.T, p *Player) (vc *discordgo.VoiceConnection, timestampsSoFar func() []time.Time, reads *atomic.Int64, cleanup func()) {
+	t.Helper()
+	vc = &discordgo.VoiceConnection{OpusSend: make(chan []byte, 1000)}
+	var mu sync.Mutex
+	var timestamps []time.Time
+	drainStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+				mu.Lock()
+				timestamps = append(timestamps, time.Now())
+				mu.Unlock()
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+
+	data, reads := pauseTestLoadResult()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Play(context.Background(), data, vc)
+	}()
+
+	timestampsSoFar = func() []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]time.Time(nil), timestamps...)
+	}
+	cleanup = func() {
+		p.Stop()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Play() did not return during test cleanup")
+		}
+		close(drainStop)
+	}
+	return vc, timestampsSoFar, reads, cleanup
+}
+
+// TestPauseStopsContinuousOpusFrames verifies that once paused (and any
+// brief, intentional wind-down fade has finished), the player stops sending
+// opus frames entirely — including silence. A handful of fade-out frames at
+// the moment Pause() is called is fine; a frame every ~20ms for the whole
+// pause window is exactly the bug (it keeps Discord's speaking indicator lit,
+// since Discord's sender marks speaking=true for every packet it forwards,
+// silence included).
+func TestPauseStopsContinuousOpusFrames(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(150 * time.Millisecond) // steady, unpaused playback
+	if len(timestampsSoFar()) == 0 {
+		t.Fatal("no frames observed before pause — test setup problem")
+	}
+
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused) // only sent once the loop has actually settled into paused
+
+	settledAt := time.Now()
+	framesAtSettle := len(timestampsSoFar())
+
+	time.Sleep(400 * time.Millisecond) // far longer than the brief wind-down fade
+
+	var framesAfterSettle int
+	for _, ts := range timestampsSoFar()[framesAtSettle:] {
+		if ts.After(settledAt) {
+			framesAfterSettle++
+		}
+	}
+	if framesAfterSettle != 0 {
+		t.Fatalf("got %d opus frame(s) sent after pause had fully settled (PlaybackPaused was already observed), want 0 — "+
+			"a continuous stream of frames while paused is what keeps Discord's speaking indicator lit", framesAfterSettle)
+	}
+}
+
+// TestPausePreservesPosition verifies the song position does not move at
+// all while paused — the user should resume exactly where they left off,
+// never losing or skipping audio.
+func TestPausePreservesPosition(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, _, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(150 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+
+	posFirst := p.GetPosition()
+	time.Sleep(300 * time.Millisecond)
+	posSecond := p.GetPosition()
+
+	if posFirst != posSecond {
+		t.Fatalf("position moved while paused: %v -> %v, want unchanged", posFirst, posSecond)
+	}
+}
+
+// TestResumeContinuesPlayback verifies that Resume() actually resumes: the
+// position advances again and opus frames flow again, picking up from
+// where the song was paused rather than staying frozen or restarting.
+func TestResumeContinuesPlayback(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(150 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+
+	posWhilePaused := p.GetPosition()
+	time.Sleep(200 * time.Millisecond)
+	if got := p.GetPosition(); got != posWhilePaused {
+		t.Fatalf("position moved before Resume() was even called: %v -> %v", posWhilePaused, got)
+	}
+
+	resumeStart := time.Now()
+	p.Resume(context.Background())
+	drainNotification(t, p, PlaybackResumed)
+
+	time.Sleep(150 * time.Millisecond)
+
+	if got := p.GetPosition(); got <= posWhilePaused {
+		t.Fatalf("position did not advance after Resume(): %v -> %v", posWhilePaused, got)
+	}
+
+	var framesAfterResume int
+	for _, ts := range timestampsSoFar() {
+		if ts.After(resumeStart) {
+			framesAfterResume++
+		}
+	}
+	if framesAfterResume == 0 {
+		t.Fatal("no opus frames were sent after Resume() — playback did not actually continue")
+	}
+}
+
+// TestStopUnblocksWhilePaused verifies that Stop() called while the player
+// is paused still makes Play() return promptly, instead of hanging forever
+// in the paused loop.
+func TestStopUnblocksWhilePaused(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 1000)}
+	drainStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+	defer close(drainStop)
+
+	data, _ := pauseTestLoadResult()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Play(context.Background(), data, vc)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+	time.Sleep(150 * time.Millisecond) // settle well past any wind-down fade, genuinely paused
+
+	p.Stop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Play() returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Play() did not return after Stop() while paused")
+	}
+}
+
+// TestContextCancelUnblocksWhilePaused verifies that canceling the
+// invocation's context while paused also makes Play() return promptly,
+// independent of Stop().
+func TestContextCancelUnblocksWhilePaused(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 1000)}
+	drainStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+	defer close(drainStop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	data, _ := pauseTestLoadResult()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Play(ctx, data, vc)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+	time.Sleep(150 * time.Millisecond)
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Play() did not return after context cancellation while paused")
+	}
+}
+
+// drainAllPending discards every notification currently queued, without
+// blocking once the channel is empty.
+func drainAllPending(p *Player) {
+	for {
+		select {
+		case <-p.Notifications:
+		default:
+			return
+		}
+	}
+}
+
+// waitForCommandsSettled polls until a burst of queued Pause()/Resume()
+// commands has actually been drained by the Play() loop, and any resulting
+// wind-down fade has fully completed. Checking fadeOutRemaining alone is
+// not enough: right after enqueuing a burst, fadeOutRemaining can still
+// read 0 simply because the loop hasn't processed the queue yet, which
+// lets a settlement check race ahead of the queue and pass for the wrong
+// reason. Waiting for the queue to empty first removes that ambiguity.
+func waitForCommandsSettled(t *testing.T, p *Player) {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		p.activeMu.Lock()
+		commands := p.activeCommands
+		pending := commands != nil && len(commands) > 0
+		p.activeMu.Unlock()
+		if !pending {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("queued pause/resume commands never drained")
+		case <-ticker.C:
+		}
+	}
+	for p.fadeOutRemaining.Load() != 0 {
+		select {
+		case <-deadline:
+			t.Fatal("fade-out never settled back to 0")
+		case <-ticker.C:
+		}
+	}
+}
+
+// TestDoublePauseIsIdempotent verifies that calling Pause() again while
+// already paused is a no-op: no extra fade-out, no extra reads from the
+// song buffer, no extra opus frames, and no duplicate PlaybackPaused
+// notification. A rearmed fade on a redundant Pause() could briefly turn
+// Discord's speaking indicator back on just as the first fix stopped it.
+func TestDoublePauseIsIdempotent(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, reads, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(150 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+	time.Sleep(150 * time.Millisecond) // let the fade fully settle into steady paused state
+
+	framesBefore := len(timestampsSoFar())
+	readsBefore := reads.Load()
+
+	p.Pause(context.Background()) // redundant — must be a no-op
+
+	select {
+	case notif := <-p.Notifications:
+		t.Fatalf("a redundant Pause() produced an unexpected notification: %+v", notif)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if got := len(timestampsSoFar()); got != framesBefore {
+		t.Fatalf("a redundant Pause() sent %d additional opus frame(s), want 0", got-framesBefore)
+	}
+	if got := reads.Load(); got != readsBefore {
+		t.Fatalf("a redundant Pause() triggered %d additional song read(s) (it rearmed the fade-out), want 0", got-readsBefore)
+	}
+	if !p.IsPaused() {
+		t.Fatal("player no longer reports paused after a redundant Pause() call")
+	}
+}
+
+// TestRapidPauseResumeSettlesOnResume verifies that rapidly toggling
+// Pause()/Resume() several times and ending on Resume() leaves playback in
+// a consistent, un-stuck state: frames flow again once things settle.
+func TestRapidPauseResumeSettlesOnResume(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(100 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		p.Pause(context.Background())
+		p.Resume(context.Background())
+	}
+	waitForCommandsSettled(t, p) // net effect cancels any fade within the same drained batch
+	drainAllPending(p)
+
+	if p.IsPaused() {
+		t.Fatal("player reports paused after rapid toggling that ended on Resume()")
+	}
+
+	settledAt := time.Now()
+	time.Sleep(150 * time.Millisecond)
+
+	var framesAfterSettle int
+	for _, ts := range timestampsSoFar() {
+		if ts.After(settledAt) {
+			framesAfterSettle++
+		}
+	}
+	if framesAfterSettle == 0 {
+		t.Fatal("no opus frames flowed after rapid pause/resume toggling settled on Resume() — playback is stuck")
+	}
+}
+
+// TestRapidPauseResumeSettlesOnPause verifies the opposite ordering: rapid
+// toggling that ends on Pause() leaves playback consistently stopped, not
+// stuck mid-transition still sending frames.
+func TestRapidPauseResumeSettlesOnPause(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(100 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		p.Resume(context.Background())
+		p.Pause(context.Background())
+	}
+	// The final Pause() runs a real wind-down fade before settling, and that
+	// settlement always ends with a PlaybackPaused notification (the loop
+	// announces it once the fade completes and the channel has drained).
+	drainNotification(t, p, PlaybackPaused)
+	drainAllPending(p)
+
+	if !p.IsPaused() {
+		t.Fatal("player does not report paused after rapid toggling that ended on Pause()")
+	}
+
+	settledAt := time.Now()
+	time.Sleep(200 * time.Millisecond)
+
+	var framesAfterSettle int
+	for _, ts := range timestampsSoFar() {
+		if ts.After(settledAt) {
+			framesAfterSettle++
+		}
+	}
+	if framesAfterSettle != 0 {
+		t.Fatalf("got %d opus frame(s) after rapid pause/resume toggling settled on Pause(), want 0", framesAfterSettle)
+	}
+}
+
+// TestPauseResumePauseEmitsOrderedNotifications verifies that a
+// Pause -> Resume -> Pause sequence, issued with the second Pause() fired
+// immediately after Resume() (no settling time in between, so Resume's own
+// settlement may still be in flight when the next Pause is queued), still
+// produces exactly Paused, then Resumed, then Paused, in that order, with
+// no opus frames once the final Pause has fully settled.
+func TestPauseResumePauseEmitsOrderedNotifications(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	_, timestampsSoFar, _, cleanup := startPausablePlay(t, p)
+	defer cleanup()
+
+	time.Sleep(100 * time.Millisecond)
+
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+
+	// Fired back-to-back, with no sleep between them: Resume's own
+	// settlement (and notification) may still be in flight when Pause is
+	// queued right behind it.
+	p.Resume(context.Background())
+	p.Pause(context.Background())
+
+	// Order matters here, so read notifications directly rather than
+	// using drainNotification's skip-ahead search.
+	first := <-p.Notifications
+	if first.Event != PlaybackResumed {
+		t.Fatalf("notification 1 = %q, want %q", first.Event, PlaybackResumed)
+	}
+	second := <-p.Notifications
+	if second.Event != PlaybackPaused {
+		t.Fatalf("notification 2 = %q, want %q", second.Event, PlaybackPaused)
+	}
+
+	if !p.IsPaused() {
+		t.Fatal("player does not report paused after the final Pause() settled")
+	}
+
+	settledAt := time.Now()
+	time.Sleep(200 * time.Millisecond)
+
+	var framesAfterSettle int
+	for _, ts := range timestampsSoFar() {
+		if ts.After(settledAt) {
+			framesAfterSettle++
+		}
+	}
+	if framesAfterSettle != 0 {
+		t.Fatalf("got %d opus frame(s) after the final Pause() settled, want 0", framesAfterSettle)
+	}
+}
+
+// TestPauseRejectedDuringAnnouncement verifies that Pause() is rejected
+// (returns false, has no effect) while a standalone announcement is
+// playing — announcements and transitions are not pausable, and silently
+// accepting the command would leave Pause() looking like it worked while
+// actually doing nothing.
+func TestPauseRejectedDuringAnnouncement(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 100)}
+	drainStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+	defer close(drainStop)
+
+	// 10 frames (200ms) of TTS audio — long enough that the announcement is
+	// still in progress when the test calls Pause().
+	ttsSamples := make([]int16, 960*2*10)
+	tts := &TTSPlayback{Samples: ttsSamples}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- p.PlayAnnouncementWithEpoch(context.Background(), tts, vc, 0)
+	}()
+
+	time.Sleep(80 * time.Millisecond) // past the 50ms priming delay, into playTransition
+
+	if accepted := p.Pause(context.Background()); accepted {
+		t.Fatal("Pause() was accepted during an announcement, want rejected")
+	}
+	if p.IsPaused() {
+		t.Fatal("player reports paused after a rejected Pause() call during an announcement")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("PlayAnnouncementWithEpoch did not return")
+	}
+}
+
+// TestStopWhilePausedPreservesFullFadeAndSilencesOnce verifies that Stop()
+// called while paused still runs the complete 5-frame wind-down fade (not
+// cut short just because the player was paused when Stop() landed), emits
+// exactly one PlaybackSilenced once that fade completes (so the controller
+// can turn Discord's speaking indicator off even though the fade itself
+// had to resend audio), and never emits a PlaybackResumed — a stop that
+// interrupts an announced pause is not a resume.
+func TestStopWhilePausedPreservesFullFadeAndSilencesOnce(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 1000)}
+	var mu sync.Mutex
+	var frameCount int
+	drainStop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-vc.OpusSend:
+				mu.Lock()
+				frameCount++
+				mu.Unlock()
+			case <-drainStop:
+				return
+			}
+		}
+	}()
+	defer close(drainStop)
+
+	data, _ := pauseTestLoadResult()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Play(context.Background(), data, vc)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	p.Pause(context.Background())
+	drainNotification(t, p, PlaybackPaused)
+	time.Sleep(100 * time.Millisecond) // genuinely steady paused, no frames flowing
+
+	mu.Lock()
+	framesBeforeStop := frameCount
+	mu.Unlock()
+
+	p.Stop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Play() returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Play() did not return after Stop() while paused")
+	}
+
+	// Play() returning only means the frames were handed to vc.OpusSend; the
+	// drain goroutine that counts them runs asynchronously, so give it a
+	// moment to actually catch up before reading the final count.
+	deadline := time.After(time.Second)
+	var framesDuringStopFade int
+	for {
+		mu.Lock()
+		framesDuringStopFade = frameCount - framesBeforeStop
+		mu.Unlock()
+		if framesDuringStopFade >= 5 {
+			break
+		}
+		select {
+		case <-deadline:
+			goto doneWaiting
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+doneWaiting:
+	if framesDuringStopFade != 5 {
+		t.Fatalf("got %d opus frame(s) during the stop fade while paused, want exactly 5 (the full wind-down)", framesDuringStopFade)
+	}
+
+	close(p.Notifications)
+	var events []PlaybackNotificationType
+	for notif := range p.Notifications {
+		events = append(events, notif.Event)
+	}
+	silencedCount := 0
+	for _, e := range events {
+		if e == PlaybackResumed {
+			t.Fatalf("Stop() while paused emitted a PlaybackResumed, want none: %v", events)
+		}
+		if e == PlaybackSilenced {
+			silencedCount++
+		}
+	}
+	if silencedCount != 1 {
+		t.Fatalf("got %d PlaybackSilenced notification(s) after Stop() while paused, want exactly 1: %v", silencedCount, events)
+	}
+	if len(events) == 0 || events[len(events)-1] != PlaybackSilenced {
+		t.Fatalf("PlaybackSilenced was not the final notification after Stop() while paused: %v", events)
+	}
+}
+
+// TestNotifyStopSilencedReturnsOnFullNotificationsBuffer verifies that
+// notifyStopSilenced cannot wedge forever when the Notifications channel is
+// already full — it must give up on its own ~250ms bound rather than
+// blocking indefinitely on a stuck consumer.
+func TestNotifyStopSilencedReturnsOnFullNotificationsBuffer(t *testing.T) {
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+
+	// Fill the Notifications buffer completely so the send inside
+	// notifyStopSilenced can never succeed.
+	for i := 0; i < cap(p.Notifications); i++ {
+		p.Notifications <- PlaybackNotification{}
+	}
+
+	// An already-drained OpusSend so waitForOpusDrainAfterStop returns
+	// immediately — this test is about the notification send bound, not
+	// the drain wait.
+	vc := &discordgo.VoiceConnection{OpusSend: make(chan []byte, 1)}
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		p.notifyStopSilenced(context.Background(), 1, "video", vc, true)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+			t.Fatalf("notifyStopSilenced took %v with a full Notifications buffer — "+
+				"want well under 1s given its own ~250ms bound", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notifyStopSilenced wedged indefinitely on a full Notifications buffer")
+	}
+}

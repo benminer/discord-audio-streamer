@@ -1919,3 +1919,71 @@ func TestApplySpeakingIntentDropsStaleSequence(t *testing.T) {
 		// good — nothing else reached voiceSpeaking
 	}
 }
+
+// TestListenForPlaybackEventsFencesStaleInvocationID verifies that a
+// PlaybackSilenced (or any playback event) carrying a PlaybackInvocationID
+// older than the one the listener has already observed is ignored outright
+// — a stop's fade-completion event arriving late, after a newer playback
+// invocation already started, must never toggle that newer invocation's
+// speaking state. A current/newer invocation ID must still apply and
+// advance the listener's tracked invocation forward.
+func TestListenForPlaybackEventsFencesStaleInvocationID(t *testing.T) {
+	channelID := "voice-channel"
+	vc := &discordgo.VoiceConnection{}
+	p := &GuildPlayer{
+		GuildID:              "test-guild",
+		Player:               &audio.Player{Notifications: make(chan audio.PlaybackNotification, 1)},
+		Queue:                &GuildQueue{},
+		playbackState:        newPlaybackState(),
+		playbackListenerStop: make(chan struct{}),
+		VoiceChannelID:       &channelID,
+		VoiceConnection:      vc,
+	}
+	p.activePlaybackInvocationID = 5
+
+	calls := make(chan bool, 4)
+	p.voiceSpeaking = func(_ *discordgo.VoiceConnection, speaking bool) error {
+		calls <- speaking
+		return nil
+	}
+
+	p.listenForPlaybackEvents()
+	defer close(p.playbackListenerStop)
+
+	// Stale: invocation ID 3 is older than the already-observed 5 — must
+	// never drive a speaking intent.
+	p.Player.Notifications <- audio.PlaybackNotification{
+		Event:                audio.PlaybackSilenced,
+		PlaybackEpoch:        p.playbackEpoch.Load(),
+		PlaybackInvocationID: 3,
+	}
+	select {
+	case got := <-calls:
+		t.Fatalf("a stale invocation ID (3 < 5) drove a speaking intent: %v", got)
+	case <-time.After(200 * time.Millisecond):
+		// good — nothing reached voiceSpeaking
+	}
+
+	// Current/newer: invocation ID 6 is newer than 5 — must apply and
+	// advance the listener's tracked invocation forward.
+	p.Player.Notifications <- audio.PlaybackNotification{
+		Event:                audio.PlaybackSilenced,
+		PlaybackEpoch:        p.playbackEpoch.Load(),
+		PlaybackInvocationID: 6,
+	}
+	select {
+	case got := <-calls:
+		if got != false {
+			t.Fatalf("speaking intent = %v, want false (PlaybackSilenced)", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a current invocation ID (6) never drove a speaking intent")
+	}
+
+	p.playbackEventsMu.Lock()
+	gotInvocationID := p.activePlaybackInvocationID
+	p.playbackEventsMu.Unlock()
+	if gotInvocationID != 6 {
+		t.Fatalf("activePlaybackInvocationID = %d, want 6 after a newer event", gotInvocationID)
+	}
+}
