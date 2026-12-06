@@ -442,8 +442,8 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 				// can transmit the existing five-frame fade.
 				continue
 			}
-			// Record frame send failure to durable journal: reason + channel depth/capacity.
-			// Guild ID not available in Player; use epoch as correlation.
+			// Record frame send failure: only on genuine failure, not user stop.
+			// Use epoch for correlation (guild ID not available in Player context).
 			diagnostics.RecordFrameSendFailure(epoch, "normal", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
 			p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 			span.Status = sentry.SpanStatusCanceled

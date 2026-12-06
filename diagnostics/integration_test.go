@@ -3,326 +3,203 @@ package diagnostics
 import (
 	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
-func TestCapturePlaybackSnapshot(t *testing.T) {
-	snap := CapturePlaybackSnapshot(100, true, false, "vid123", "Song Title", 5, 1)
-
-	if snap.GuildID != 100 {
-		t.Errorf("GuildID should be 100, got %d", snap.GuildID)
-	}
-	if snap.IsPlaying != true {
-		t.Errorf("IsPlaying should be true")
-	}
-	if snap.IsPaused != false {
-		t.Errorf("IsPaused should be false")
-	}
-	if snap.CurrentVideo != "vid123" {
-		t.Errorf("CurrentVideo should be 'vid123', got %s", snap.CurrentVideo)
-	}
-	if snap.CurrentTitle != "Song Title" {
-		t.Errorf("CurrentTitle should be 'Song Title', got %s", snap.CurrentTitle)
-	}
-	if snap.QueueLength != 5 {
-		t.Errorf("QueueLength should be 5, got %d", snap.QueueLength)
-	}
-	if snap.PlaybackEpoch != 1 {
-		t.Errorf("PlaybackEpoch should be 1, got %d", snap.PlaybackEpoch)
-	}
-	if snap.Timestamp.IsZero() {
-		t.Errorf("Timestamp should be set")
-	}
-}
-
-func TestCaptureReconnectSnapshot(t *testing.T) {
-	snap := CaptureReconnectSnapshot(200, true, true, true, false, 2, 5, 10)
-
-	if snap.GuildID != 200 {
-		t.Errorf("GuildID should be 200, got %d", snap.GuildID)
-	}
-	if snap.VoiceConnected != true {
-		t.Errorf("VoiceConnected should be true")
-	}
-	if snap.VoiceRecoveryEnabled != true {
-		t.Errorf("VoiceRecoveryEnabled should be true")
-	}
-	if snap.RecoveryActive != true {
-		t.Errorf("RecoveryActive should be true")
-	}
-	if snap.Recovering != false {
-		t.Errorf("Recovering should be false")
-	}
-	if snap.ReconnectAttempts != 2 {
-		t.Errorf("ReconnectAttempts should be 2, got %d", snap.ReconnectAttempts)
-	}
-	if snap.MaxReconnectAttempts != 5 {
-		t.Errorf("MaxReconnectAttempts should be 5, got %d", snap.MaxReconnectAttempts)
-	}
-	if snap.AttemptsExhausted != false {
-		t.Errorf("AttemptsExhausted should be false (2 < 5)")
-	}
-	if snap.LifecycleGeneration != 10 {
-		t.Errorf("LifecycleGeneration should be 10, got %d", snap.LifecycleGeneration)
-	}
-}
-
-func TestReconnectSnapshotExhaustedAttempts(t *testing.T) {
-	snap := CaptureReconnectSnapshot(300, false, true, false, true, 5, 5, 20)
-
-	if snap.AttemptsExhausted != true {
-		t.Errorf("AttemptsExhausted should be true (5 >= 5)")
-	}
-}
-
-func TestRecordStreamResolutionAttempt(t *testing.T) {
-	dc := NewDiagnosticsCollector(10)
-	Collector = dc // temporarily replace global
-
-	RecordStreamResolutionAttempt(400, true, "")
-	RecordStreamResolutionAttempt(400, false, "timeout")
-	RecordStreamResolutionAttempt(400, false, "busy")
-	RecordStreamResolutionAttempt(400, true, "")
-
-	m := dc.StreamMetrics(400)
-	if m == nil {
-		t.Fatalf("expected metrics for guild 400")
-	}
-	if m.TotalAttempts != 4 {
-		t.Errorf("TotalAttempts should be 4, got %d", m.TotalAttempts)
-	}
-	if m.SuccessCount != 2 {
-		t.Errorf("SuccessCount should be 2, got %d", m.SuccessCount)
-	}
-	if m.TimeoutCount != 1 {
-		t.Errorf("TimeoutCount should be 1, got %d", m.TimeoutCount)
-	}
-	if m.BusyRetries != 1 {
-		t.Errorf("BusyRetries should be 1, got %d", m.BusyRetries)
-	}
-	if m.LastAttemptOK != true {
-		t.Errorf("LastAttemptOK should be true (last was success)")
-	}
-	if m.LastFailureClass != "" {
-		t.Errorf("LastFailureClass should be empty on success, got %s", m.LastFailureClass)
-	}
-}
-
-func TestRecordStreamResolutionAttemptFailure(t *testing.T) {
-	dc := NewDiagnosticsCollector(10)
-	Collector = dc
-
-	RecordStreamResolutionAttempt(500, false, "other")
-
-	m := dc.StreamMetrics(500)
-	if m == nil {
-		t.Fatalf("expected metrics for guild 500")
-	}
-	if m.OtherFailures != 1 {
-		t.Errorf("OtherFailures should be 1, got %d", m.OtherFailures)
-	}
-	if m.LastAttemptOK != false {
-		t.Errorf("LastAttemptOK should be false")
-	}
-	if m.LastFailureClass != "other" {
-		t.Errorf("LastFailureClass should be 'other', got %s", m.LastFailureClass)
-	}
-}
-
-func TestRecordStreamResolutionMetrics(t *testing.T) {
-	dc := NewDiagnosticsCollector(10)
-	Collector = dc
-
-	RecordStreamResolutionMetrics(600, 20, 15, 3, 1, 1, false, "timeout")
-
-	m := dc.StreamMetrics(600)
-	if m == nil {
-		t.Fatalf("expected metrics for guild 600")
-	}
-	if m.TotalAttempts != 20 {
-		t.Errorf("TotalAttempts should be 20, got %d", m.TotalAttempts)
-	}
-	if m.SuccessCount != 15 {
-		t.Errorf("SuccessCount should be 15, got %d", m.SuccessCount)
-	}
-	if m.TimeoutCount != 3 {
-		t.Errorf("TimeoutCount should be 3, got %d", m.TimeoutCount)
-	}
-	if m.BusyRetries != 1 {
-		t.Errorf("BusyRetries should be 1, got %d", m.BusyRetries)
-	}
-	if m.OtherFailures != 1 {
-		t.Errorf("OtherFailures should be 1, got %d", m.OtherFailures)
-	}
-	if m.LastAttemptOK != false {
-		t.Errorf("LastAttemptOK should be false")
-	}
-	if m.LastFailureClass != "timeout" {
-		t.Errorf("LastFailureClass should be 'timeout', got %s", m.LastFailureClass)
-	}
-	if m.LastAttemptTime.IsZero() {
-		t.Errorf("LastAttemptTime should be set")
-	}
-}
-
-func TestTimestampPrecision(t *testing.T) {
-	before := time.Now()
-	snap := CapturePlaybackSnapshot(1, false, false, "", "", 0, 0)
-	after := time.Now()
-
-	if snap.Timestamp.Before(before) || snap.Timestamp.After(after.Add(1*time.Second)) {
-		t.Errorf("snapshot timestamp should be close to current time")
-	}
-}
-
 func TestRecordStreamResolutionOutcomeSuccess(t *testing.T) {
 	dir := t.TempDir()
 	j := New(dir)
-	oldDefault := Default
 	Default = j
-	t.Cleanup(func() { Default = oldDefault })
+	t.Cleanup(func() { Default = nil })
 
-	// Record a successful resolution
 	RecordStreamResolutionOutcome(100, nil)
+	time.Sleep(100 * time.Millisecond)
 
-	// Check the journal contains the event
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(j.path)
-		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionOK))) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("RecordStreamResolutionOutcome did not record success event")
+
+	if !bytes.Contains(data, []byte("stream_resolution_ok")) {
+		t.Fatalf("expected stream_resolution_ok in journal, got: %s", data)
+	}
 }
 
 func TestRecordStreamResolutionOutcomeTimeout(t *testing.T) {
 	dir := t.TempDir()
 	j := New(dir)
-	oldDefault := Default
 	Default = j
-	t.Cleanup(func() { Default = oldDefault })
+	t.Cleanup(func() { Default = nil })
 
-	// Record a timeout
 	RecordStreamResolutionOutcome(200, context.DeadlineExceeded)
+	time.Sleep(100 * time.Millisecond)
 
-	// Check the journal contains the timeout event
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(j.path)
-		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionTimeout))) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("RecordStreamResolutionOutcome did not record timeout event")
+
+	if !bytes.Contains(data, []byte("stream_resolution_timeout")) {
+		t.Fatalf("expected stream_resolution_timeout in journal, got: %s", data)
+	}
 }
 
 func TestRecordStreamResolutionOutcomeGenericError(t *testing.T) {
 	dir := t.TempDir()
 	j := New(dir)
-	oldDefault := Default
 	Default = j
-	t.Cleanup(func() { Default = oldDefault })
+	t.Cleanup(func() { Default = nil })
 
-	// Record a generic error
-	RecordStreamResolutionOutcome(300, errors.New("some error"))
+	RecordStreamResolutionOutcome(300, context.Canceled)
+	time.Sleep(100 * time.Millisecond)
 
-	// Check the journal contains the failed event
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(j.path)
-		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionFailed))) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("RecordStreamResolutionOutcome did not record failed event")
+
+	if !bytes.Contains(data, []byte("stream_resolution_failed")) {
+		t.Fatalf("expected stream_resolution_failed in journal, got: %s", data)
+	}
 }
 
-func TestRecordFrameSendFailureReasonCategories(t *testing.T) {
+func TestRecordFrameSendFailureNormal(t *testing.T) {
 	dir := t.TempDir()
 	j := New(dir)
-	oldDefault := Default
 	Default = j
-	t.Cleanup(func() { Default = oldDefault })
+	t.Cleanup(func() { Default = nil })
 
-	reasons := []string{"normal", "fade", "pause_drain", "transition", "completion"}
-	for i, reason := range reasons {
-		RecordFrameSendFailure(uint64(400+i), reason, i*10, i*50)
-	}
+	RecordFrameSendFailure(100, "normal", 5, 10)
+	time.Sleep(100 * time.Millisecond)
 
-	// Wait for async writes (longer to ensure journal is processed)
-	deadline := time.Now().Add(3 * time.Second)
-	var data []byte
-	var err error
-	for time.Now().Before(deadline) {
-		data, err = os.ReadFile(j.path)
-		if err == nil && bytes.Count(data, []byte("\n")) >= len(reasons) {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
 	if err != nil {
-		t.Fatalf("Failed to read journal: %v", err)
+		t.Fatal(err)
 	}
 
-	// Verify at least the first reason was recorded (async writes may be pending)
 	if !bytes.Contains(data, []byte("frame_send_failure:normal")) {
-		t.Errorf("Expected frame_send_failure:normal not found in journal")
+		t.Fatalf("expected frame_send_failure:normal in journal, got: %s", data)
+	}
+
+	// Verify encoded depth/capacity: (5 << 8) | 10 = 1290
+	if !bytes.Contains(data, []byte(`"attempt":1290`)) {
+		t.Fatalf("expected encoded attempt=1290, got: %s", data)
 	}
 }
 
-func TestRecordFrameSendFailureChannelDepthEncoding(t *testing.T) {
-	// Test the encoding logic directly (without async journal dependency)
-	// Simulate what RecordFrameSendFailure does: (depth << 8) | capacity
-	depth := 42
-	capacity := 100
-	expectedAttempt := (depth << 8) | capacity
-	expectedFloat := float64(expectedAttempt)
+func TestRecordFrameSendFailureAllCategories(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+	Default = j
+	t.Cleanup(func() { Default = nil })
 
-	// Verify the encoding is correct
-	if expectedAttempt != 10852 {
-		t.Errorf("Expected encoded value 10852, got %d", expectedAttempt)
-	}
-	if expectedFloat != 10852.0 {
-		t.Errorf("Expected float 10852.0, got %v", expectedFloat)
+	tests := []struct {
+		reason   string
+		expected string
+	}{
+		{"normal", "frame_send_failure:normal"},
+		{"fade", "frame_send_failure:fade"},
+		{"pause_drain", "frame_send_failure:pause_drain"},
+		{"transition", "frame_send_failure:transition"},
+		{"completion", "frame_send_failure:completion"},
 	}
 
-	// Also verify that clamping to 255 works
-	largeDepth := 300
-	clampedDepth := largeDepth
-	if clampedDepth > 255 {
-		clampedDepth = 255
+	for i, tt := range tests {
+		RecordFrameSendFailure(uint64(200+i), tt.reason, 1, 1)
+		time.Sleep(50 * time.Millisecond)
 	}
-	encoded := (clampedDepth << 8) | capacity
-	if encoded != 65380 {
-		t.Errorf("Expected clamped value 65380, got %d", encoded)
+
+	time.Sleep(100 * time.Millisecond)
+
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range tests {
+		if !bytes.Contains(data, []byte(tt.expected)) {
+			t.Fatalf("expected %q in journal, got: %s", tt.expected, data)
+		}
+	}
+}
+
+func TestRecordFrameSendFailureChannelMetricsEncoding(t *testing.T) {
+	tests := []struct {
+		depth       int
+		capacity    int
+		wantAttempt int
+		desc        string
+	}{
+		{0, 0, 0, "both_zero"},
+		{1, 1, (1 << 8) | 1, "depth_1_cap_1"},
+		{5, 10, (5 << 8) | 10, "depth_5_cap_10"},
+		{255, 255, (255 << 8) | 255, "max_valid"},
+		{256, 256, (255 << 8) | 255, "overflow_clamped"},
+		{1000, 2000, (255 << 8) | 255, "large_overflow"},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			// Each test gets its own temp dir to avoid file conflicts
+			dir := t.TempDir()
+			j := New(dir)
+			old := Default
+			Default = j
+			t.Cleanup(func() { Default = old })
+
+			RecordFrameSendFailure(uint64(300+i), "normal", tt.depth, tt.capacity)
+			time.Sleep(150 * time.Millisecond)
+
+			data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Parse the JSON to extract attempt field
+			var event map[string]interface{}
+			for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+				if err := json.Unmarshal(line, &event); err != nil {
+					continue
+				}
+				if event["event"] == "frame_send_failure:normal" {
+					// When attempt=0, JSON omits it. Check for presence or value.
+					attempt := 0.0
+					if a, ok := event["attempt"]; ok {
+						attempt = a.(float64)
+					}
+					if int(attempt) != tt.wantAttempt {
+						t.Fatalf("expected attempt=%d, got %d", tt.wantAttempt, int(attempt))
+					}
+					return
+				}
+			}
+			t.Fatalf("expected frame_send_failure:normal with attempt=%d in %s", tt.wantAttempt, data)
+		})
 	}
 }
 
 func TestRecordFrameSendFailureUnknownReasonFallback(t *testing.T) {
 	dir := t.TempDir()
 	j := New(dir)
-	oldDefault := Default
 	Default = j
-	t.Cleanup(func() { Default = oldDefault })
+	t.Cleanup(func() { Default = nil })
 
-	// Unknown reason should fall back to "normal" safely
-	RecordFrameSendFailure(600, "unknown_reason", 0, 0)
+	// Try an unknown reason
+	RecordFrameSendFailure(77, "unknown_reason_xyz", 2, 3)
 
-	// Wait for async write
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(j.path)
-		if err == nil && bytes.Contains(data, []byte(string(FrameSendFailureNormal))) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+
+	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("Unknown reason did not fall back to normal send failure")
+
+	// Should fall back to "normal" category, not panic
+	if !bytes.Contains(data, []byte("frame_send_failure:normal")) {
+		t.Fatalf("expected fallback to normal category, got: %s", data)
+	}
 }

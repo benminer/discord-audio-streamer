@@ -102,7 +102,11 @@ func (j *Journal) record(e entry) error {
 	default:
 		return errors.New("unknown diagnostic event")
 	}
-	if e.Attempt < 0 || e.Attempt > 100 {
+	// Attempt field encodes multiple schemas:
+	// - Recovery attempts: 0-100 (bounded retry count)
+	// - Frame send metrics: (depth << 8) | capacity (up to 65535 for encoded metrics)
+	// Allow full uint16 range to support both use cases.
+	if e.Attempt < 0 || e.Attempt > 65535 {
 		return errors.New("invalid attempt")
 	}
 	data, err := json.Marshal(e)
