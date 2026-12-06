@@ -17,10 +17,14 @@ import (
 type Event string
 
 const (
-	VoiceUnready      Event = "voice_unready"
-	RecoveryAttempt   Event = "recovery_attempt"
-	RecoverySucceeded Event = "recovery_succeeded"
-	RecoveryFailed    Event = "recovery_failed"
+	VoiceUnready         Event = "voice_unready"
+	RecoveryAttempt      Event = "recovery_attempt"
+	RecoverySucceeded    Event = "recovery_succeeded"
+	RecoveryFailed       Event = "recovery_failed"
+	StreamResolutionOK   Event = "stream_resolution_ok"
+	StreamResolutionTimeout Event = "stream_resolution_timeout"
+	StreamResolutionBusy Event = "stream_resolution_busy"
+	StreamResolutionFailed  Event = "stream_resolution_failed"
 )
 
 const maxFileBytes int64 = 1 << 20
@@ -84,7 +88,8 @@ func (j *Journal) Record(event Event, attempt int) error {
 
 func (j *Journal) record(e entry) error {
 	switch e.Event {
-	case VoiceUnready, RecoveryAttempt, RecoverySucceeded, RecoveryFailed:
+	case VoiceUnready, RecoveryAttempt, RecoverySucceeded, RecoveryFailed,
+		StreamResolutionOK, StreamResolutionTimeout, StreamResolutionBusy, StreamResolutionFailed:
 	default:
 		return errors.New("unknown diagnostic event")
 	}

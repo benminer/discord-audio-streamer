@@ -1,6 +1,10 @@
 package diagnostics
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -172,4 +176,70 @@ func TestTimestampPrecision(t *testing.T) {
 	if snap.Timestamp.Before(before) || snap.Timestamp.After(after.Add(1*time.Second)) {
 		t.Errorf("snapshot timestamp should be close to current time")
 	}
+}
+
+func TestRecordStreamResolutionOutcomeSuccess(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+	oldDefault := Default
+	Default = j
+	t.Cleanup(func() { Default = oldDefault })
+
+	// Record a successful resolution
+	RecordStreamResolutionOutcome(100, nil)
+
+	// Check the journal contains the event
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(j.path)
+		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionOK))) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("RecordStreamResolutionOutcome did not record success event")
+}
+
+func TestRecordStreamResolutionOutcomeTimeout(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+	oldDefault := Default
+	Default = j
+	t.Cleanup(func() { Default = oldDefault })
+
+	// Record a timeout
+	RecordStreamResolutionOutcome(200, context.DeadlineExceeded)
+
+	// Check the journal contains the timeout event
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(j.path)
+		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionTimeout))) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("RecordStreamResolutionOutcome did not record timeout event")
+}
+
+func TestRecordStreamResolutionOutcomeGenericError(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+	oldDefault := Default
+	Default = j
+	t.Cleanup(func() { Default = oldDefault })
+
+	// Record a generic error
+	RecordStreamResolutionOutcome(300, errors.New("some error"))
+
+	// Check the journal contains the failed event
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(j.path)
+		if err == nil && bytes.Contains(data, []byte(string(StreamResolutionFailed))) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("RecordStreamResolutionOutcome did not record failed event")
 }
