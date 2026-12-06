@@ -1,55 +1,11 @@
 // Package diagnostics provides integration helpers for recording durable incident events.
 package diagnostics
 
-import (
-	"context"
-	"errors"
-)
-
-// RecordStreamResolutionOutcome records a stream resolution attempt to the durable incident journal.
-// Safe to call from any goroutine; uses async buffered channel (capacity 64).
-//
-// Parameters:
-//   - guildID: numeric guild identifier (safe metadata only)
-//   - err: the error returned from stream resolution (may be nil for success)
-//
-// Categorizes errors into safe, non-secret failure classes:
-//   - nil error → StreamResolutionOK (attempt counter = 1)
-//   - ErrStreamBusy → StreamResolutionBusy (attempt counter = retry count, if tracked)
-//   - context.DeadlineExceeded → StreamResolutionTimeout (attempt counter = 0)
-//   - Any other error → StreamResolutionFailed (attempt counter = 0)
-func RecordStreamResolutionOutcome(guildID uint64, err error) {
-	if Default == nil {
-		return
-	}
-
-	var event Event
-	attempt := 0
-
-	if err == nil {
-		event = StreamResolutionOK
-	} else if errors.Is(err, ErrStreamBusy) {
-		event = StreamResolutionBusy
-		// attempt is left as 0; if retries are tracked, can be set by caller
-	} else if errors.Is(err, context.DeadlineExceeded) {
-		event = StreamResolutionTimeout
-	} else {
-		event = StreamResolutionFailed
-	}
-
-	RecordAsync(event, attempt, guildID)
-}
-
-// ErrStreamBusy is a marker error type (defined in youtube/ package; imported here for reference).
-// In actual use, controller will check errors.Is(err, youtube.ErrStreamBusy).
-// This is a placeholder for type checking; the actual error comes from youtube/client.go.
-var ErrStreamBusy error
-
 // RecordFrameSendFailure records a frame send failure to the durable journal.
 // Safe to call from playback loop goroutines; uses async buffered channel (capacity 64).
 //
 // Parameters:
-//   - guildID: numeric guild identifier (safe metadata only; use epoch for correlation if guild not available)
+//   - guildID: numeric guild identifier (zero if unknown)
 //   - reason: safe categorization of which send path failed (from audio/player.go call sites):
 //     "normal" (regular frames), "fade" (fade-out), "pause_drain" (pause wait),
 //     "transition" (announcement/transition), "completion" (final drain)

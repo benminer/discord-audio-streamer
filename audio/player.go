@@ -39,6 +39,7 @@ type playbackCommand struct {
 const playbackCommandBuffer = 32
 
 type Player struct {
+	diagnosticGuildID          uint64 // set before the player is published
 	Notifications              chan PlaybackNotification
 	logger                     *log.Entry
 	encoder                    *opus.Encoder
@@ -98,6 +99,24 @@ func NewPlayer() (*Player, error) {
 	player.stopping.Store(false)
 	player.volume.Store(100) // default to 100% volume
 	return player, nil
+}
+
+// SetDiagnosticGuildID identifies the guild in incident records. Call before playback starts.
+func (p *Player) SetDiagnosticGuildID(guildID uint64) {
+	p.diagnosticGuildID = guildID
+}
+
+// recordFrameFailure suppresses expected stop and cancellation paths.
+func (p *Player) recordFrameFailure(ctx context.Context, stop <-chan struct{}, reason string, vc *discordgo.VoiceConnection) {
+	if ctx.Err() != nil || p.stopping.Load() {
+		return
+	}
+	select {
+	case <-stop:
+		return
+	default:
+	}
+	diagnostics.RecordFrameSendFailure(p.diagnosticGuildID, reason, len(vc.OpusSend), cap(vc.OpusSend))
 }
 
 func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *discordgo.VoiceConnection) error {
@@ -251,7 +270,7 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 						return nil
 					}
 					// Record fade frame send failure: reason + channel depth/capacity.
-					diagnostics.RecordFrameSendFailure(epoch, "fade", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
+					p.recordFrameFailure(ctx, stop, "fade", voiceChannel)
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -296,7 +315,7 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 						continue
 					}
 					// Record pause drain failure: reason + channel depth/capacity.
-					diagnostics.RecordFrameSendFailure(epoch, "pause_drain", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
+					p.recordFrameFailure(ctx, stop, "pause_drain", voiceChannel)
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -352,7 +371,7 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 						return nil
 					}
 					// Record completion drain failure: reason + channel depth/capacity.
-					diagnostics.RecordFrameSendFailure(epoch, "completion", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
+					p.recordFrameFailure(ctx, stop, "completion", voiceChannel)
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -443,8 +462,8 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 				continue
 			}
 			// Record frame send failure: only on genuine failure, not user stop.
-			// Use epoch for correlation (guild ID not available in Player context).
-			diagnostics.RecordFrameSendFailure(epoch, "normal", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
+			// The player carries the guild ID assigned by the controller.
+			p.recordFrameFailure(ctx, stop, "normal", voiceChannel)
 			p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 			span.Status = sentry.SpanStatusCanceled
 			return nil
@@ -637,7 +656,7 @@ func (p *Player) playTransition(ctx context.Context, tts *TTSPlayback, vc *disco
 		frame := append([]byte(nil), opusBuf[:encoded]...)
 		if !safeSendOpusStop(vc, stop, ctx.Done(), frame) {
 			// Record transition frame send failure: reason + channel depth/capacity.
-			diagnostics.RecordFrameSendFailure(epoch, "transition", len(vc.OpusSend), cap(vc.OpusSend))
+			p.recordFrameFailure(ctx, stop, "transition", vc)
 			return false
 		}
 		<-ticker.C

@@ -2,70 +2,12 @@ package diagnostics
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
-
-func TestRecordStreamResolutionOutcomeSuccess(t *testing.T) {
-	dir := t.TempDir()
-	j := New(dir)
-	Default = j
-	t.Cleanup(func() { Default = nil })
-
-	RecordStreamResolutionOutcome(100, nil)
-	time.Sleep(100 * time.Millisecond)
-
-	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Contains(data, []byte("stream_resolution_ok")) {
-		t.Fatalf("expected stream_resolution_ok in journal, got: %s", data)
-	}
-}
-
-func TestRecordStreamResolutionOutcomeTimeout(t *testing.T) {
-	dir := t.TempDir()
-	j := New(dir)
-	Default = j
-	t.Cleanup(func() { Default = nil })
-
-	RecordStreamResolutionOutcome(200, context.DeadlineExceeded)
-	time.Sleep(100 * time.Millisecond)
-
-	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Contains(data, []byte("stream_resolution_timeout")) {
-		t.Fatalf("expected stream_resolution_timeout in journal, got: %s", data)
-	}
-}
-
-func TestRecordStreamResolutionOutcomeGenericError(t *testing.T) {
-	dir := t.TempDir()
-	j := New(dir)
-	Default = j
-	t.Cleanup(func() { Default = nil })
-
-	RecordStreamResolutionOutcome(300, context.Canceled)
-	time.Sleep(100 * time.Millisecond)
-
-	data, err := os.ReadFile(filepath.Join(dir, "incident-events.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Contains(data, []byte("stream_resolution_failed")) {
-		t.Fatalf("expected stream_resolution_failed in journal, got: %s", data)
-	}
-}
 
 func TestRecordFrameSendFailureNormal(t *testing.T) {
 	dir := t.TempDir()
