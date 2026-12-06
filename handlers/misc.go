@@ -40,7 +40,7 @@ func (manager *Manager) onHelp(ctx context.Context, transaction *sentry.Span, in
 	response := gemini.GenerateHelpfulResponse(ctx, "(user issued the help command, return a nicely formatted help menu)")
 	if response == "" {
 		response = `**Music Control:**
-/play (or /queue) - Queue a song. Takes a search query, YouTube URL/playlist, or Spotify URL. Note: YouTube links with ?list= will queue the whole playlist
+/play (or /queue) - Queue a song. Takes a search query, YouTube URL/playlist, or Spotify URL. Video links queue the selected video; playlist-only links queue the playlist.
 /skip - Skip the current song and play the next in queue
 /pause (or /stop) - Pause the current song
 /resume - Resume playback
