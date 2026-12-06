@@ -17,13 +17,13 @@ import (
 type Event string
 
 const (
-	VoiceUnready         Event = "voice_unready"
-	RecoveryAttempt      Event = "recovery_attempt"
-	RecoverySucceeded    Event = "recovery_succeeded"
-	RecoveryFailed       Event = "recovery_failed"
-	StreamResolutionOK   Event = "stream_resolution_ok"
+	VoiceUnready            Event = "voice_unready"
+	RecoveryAttempt         Event = "recovery_attempt"
+	RecoverySucceeded       Event = "recovery_succeeded"
+	RecoveryFailed          Event = "recovery_failed"
+	StreamResolutionOK      Event = "stream_resolution_ok"
 	StreamResolutionTimeout Event = "stream_resolution_timeout"
-	StreamResolutionBusy Event = "stream_resolution_busy"
+	StreamResolutionBusy    Event = "stream_resolution_busy"
 	StreamResolutionFailed  Event = "stream_resolution_failed"
 
 	// Frame send failures with reason categorization (audio/player.go call sites)
