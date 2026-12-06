@@ -222,15 +222,15 @@ func (manager *Manager) QueryAndQueue(ctx context.Context, transaction *sentry.S
 		return
 	}
 
-	// Check for YouTube playlist URL first
+	// A video link may include playlist context; prefer the selected video.
 	youtubeURL := youtube.ParseYouTubeURL(query)
-	if youtubeURL.PlaylistID != "" {
+	if isYouTubePlaylistOnly(youtubeURL) {
 		log.Debugf("Detected YouTube playlist URL: %s", youtubeURL.PlaylistID)
 		manager.handleYouTubePlaylist(ctx, interaction, player, youtubeURL.PlaylistID)
 		return
 	}
 
-	videoID := youtube.ParseYoutubeUrl(query)
+	videoID := youtubeURL.VideoID
 
 	var video youtube.VideoResponse
 	var fallbacks []youtube.VideoResponse
@@ -531,4 +531,9 @@ func (manager *Manager) handleShuffle(ctx context.Context, interaction *Interact
 			Content: djResponse + hint,
 		},
 	}
+}
+
+// isYouTubePlaylistOnly distinguishes a playlist page from a video in a playlist.
+func isYouTubePlaylistOnly(link youtube.YouTubeURLResult) bool {
+	return link.PlaylistID != "" && link.VideoID == ""
 }
