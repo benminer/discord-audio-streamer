@@ -17,10 +17,21 @@ import (
 type Event string
 
 const (
-	VoiceUnready      Event = "voice_unready"
-	RecoveryAttempt   Event = "recovery_attempt"
-	RecoverySucceeded Event = "recovery_succeeded"
-	RecoveryFailed    Event = "recovery_failed"
+	VoiceUnready            Event = "voice_unready"
+	RecoveryAttempt         Event = "recovery_attempt"
+	RecoverySucceeded       Event = "recovery_succeeded"
+	RecoveryFailed          Event = "recovery_failed"
+	StreamResolutionOK      Event = "stream_resolution_ok"
+	StreamResolutionTimeout Event = "stream_resolution_timeout"
+	StreamResolutionBusy    Event = "stream_resolution_busy"
+	StreamResolutionFailed  Event = "stream_resolution_failed"
+
+	// Frame send failures with reason categorization (audio/player.go call sites)
+	FrameSendFailureNormal     Event = "frame_send_failure:normal"      // Sending regular song frames
+	FrameSendFailureFade       Event = "frame_send_failure:fade"        // Sending fade-out frames
+	FrameSendFailurePauseDrain Event = "frame_send_failure:pause_drain" // Waiting for pause fade to drain
+	FrameSendFailureTransition Event = "frame_send_failure:transition"  // Sending transition/announcement frames
+	FrameSendFailureCompletion Event = "frame_send_failure:completion"  // Waiting for final frames to drain
 )
 
 const maxFileBytes int64 = 1 << 20
@@ -84,11 +95,18 @@ func (j *Journal) Record(event Event, attempt int) error {
 
 func (j *Journal) record(e entry) error {
 	switch e.Event {
-	case VoiceUnready, RecoveryAttempt, RecoverySucceeded, RecoveryFailed:
+	case VoiceUnready, RecoveryAttempt, RecoverySucceeded, RecoveryFailed,
+		StreamResolutionOK, StreamResolutionTimeout, StreamResolutionBusy, StreamResolutionFailed,
+		FrameSendFailureNormal, FrameSendFailureFade, FrameSendFailurePauseDrain,
+		FrameSendFailureTransition, FrameSendFailureCompletion:
 	default:
 		return errors.New("unknown diagnostic event")
 	}
-	if e.Attempt < 0 || e.Attempt > 100 {
+	// Attempt field encodes multiple schemas:
+	// - Recovery attempts: 0-100 (bounded retry count)
+	// - Frame send metrics: (depth << 8) | capacity (up to 65535 for encoded metrics)
+	// Allow full uint16 range to support both use cases.
+	if e.Attempt < 0 || e.Attempt > 65535 {
 		return errors.New("invalid attempt")
 	}
 	data, err := json.Marshal(e)

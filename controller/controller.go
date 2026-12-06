@@ -333,6 +333,10 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 		return nil
 	}
 
+	if numericGuildID, parseErr := strconv.ParseUint(guildID, 10, 64); parseErr == nil {
+		player.SetDiagnosticGuildID(numericGuildID)
+	}
+
 	playerCtx, playerCancel := context.WithCancel(context.Background())
 	ps := newPlaybackState()
 	player.SetTTSConsumer(ps)

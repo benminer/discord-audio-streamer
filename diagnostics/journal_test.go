@@ -169,3 +169,78 @@ func TestAsyncWorkerReportsWriteFailure(t *testing.T) {
 	}
 	t.Fatal("worker did not report write failure")
 }
+
+func TestJournalStreamResolutionEvents(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+
+	// Record all stream resolution events
+	events := []Event{StreamResolutionOK, StreamResolutionTimeout, StreamResolutionBusy, StreamResolutionFailed}
+	for i, evt := range events {
+		if err := j.Record(evt, i); err != nil {
+			t.Fatalf("Record %s failed: %v", evt, err)
+		}
+	}
+
+	// Verify all events were persisted
+	data, err := os.ReadFile(j.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != len(events) {
+		t.Fatalf("expected %d events, got %d", len(events), len(lines))
+	}
+
+	for i, line := range lines {
+		var v map[string]interface{}
+		if err := json.Unmarshal(line, &v); err != nil {
+			t.Fatal(err)
+		}
+		if v["event"] != string(events[i]) {
+			t.Errorf("event %d: expected %s, got %s", i, events[i], v["event"])
+		}
+		// attempt is omitted when 0, present otherwise
+		if i > 0 && v["attempt"] != float64(i) {
+			t.Errorf("event %d: expected attempt %d, got %v", i, i, v["attempt"])
+		}
+	}
+}
+
+func TestJournalFrameSendFailureEvents(t *testing.T) {
+	dir := t.TempDir()
+	j := New(dir)
+
+	// Record all frame send failure event types
+	events := []Event{
+		FrameSendFailureNormal, FrameSendFailureFade, FrameSendFailurePauseDrain,
+		FrameSendFailureTransition, FrameSendFailureCompletion,
+	}
+	for i, evt := range events {
+		if err := j.Record(evt, i); err != nil {
+			t.Fatalf("Record %s failed: %v", evt, err)
+		}
+	}
+
+	// Verify all events were persisted
+	data, err := os.ReadFile(j.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != len(events) {
+		t.Fatalf("expected %d events, got %d", len(events), len(lines))
+	}
+
+	for i, line := range lines {
+		var v map[string]interface{}
+		if err := json.Unmarshal(line, &v); err != nil {
+			t.Fatal(err)
+		}
+		if v["event"] != string(events[i]) {
+			t.Errorf("event %d: expected %s, got %s", i, events[i], v["event"])
+		}
+	}
+}
