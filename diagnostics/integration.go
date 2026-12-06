@@ -1,0 +1,112 @@
+// Package diagnostics provides integration helpers for recording controller state snapshots.
+package diagnostics
+
+import (
+	"time"
+)
+
+// CapturePlaybackSnapshot creates a PlaybackDiagnostics snapshot from controller state.
+// All parameters are safe metadata only; this function never accesses production services or secrets.
+//
+// Parameters:
+//   - guildID: numeric guild identifier
+//   - isPlaying, isPaused: boolean playback state flags
+//   - currentVideoID, currentTitle: safe metadata about current track
+//   - queueLength: count of items in queue
+//   - playbackEpoch: epoch identifier for correlation
+//
+// Returns a frozen snapshot suitable for storage in the diagnostics collector.
+func CapturePlaybackSnapshot(guildID uint64, isPlaying, isPaused bool, currentVideoID, currentTitle string, queueLength int, playbackEpoch uint64) PlaybackDiagnostics {
+	return PlaybackDiagnostics{
+		Timestamp:     time.Now().UTC(),
+		GuildID:       guildID,
+		IsPlaying:     isPlaying,
+		IsPaused:      isPaused,
+		CurrentVideo:  currentVideoID,
+		CurrentTitle:  currentTitle,
+		QueueLength:   queueLength,
+		PlaybackEpoch: playbackEpoch,
+	}
+}
+
+// CaptureReconnectSnapshot creates a ReconnectDiagnostics snapshot from voice recovery state.
+// All parameters are safe booleans and attempt counters; never includes URLs, secrets, or connection details.
+//
+// Parameters:
+//   - guildID: numeric guild identifier
+//   - voi connected, recoveryEnabled, recoveryActive, recovering: boolean state flags
+//   - attemptCount, maxAttempts: counters for reconnection attempts
+//   - lifecycleGeneration: generation number for correlation
+//
+// Returns a frozen snapshot suitable for storage in the diagnostics collector.
+func CaptureReconnectSnapshot(guildID uint64, voiceConnected, recoveryEnabled, recoveryActive, recovering bool, attemptCount, maxAttempts int, lifecycleGeneration uint64) ReconnectDiagnostics {
+	return ReconnectDiagnostics{
+		Timestamp:            time.Now().UTC(),
+		GuildID:              guildID,
+		VoiceConnected:       voiceConnected,
+		VoiceRecoveryEnabled: recoveryEnabled,
+		RecoveryActive:       recoveryActive,
+		Recovering:           recovering,
+		ReconnectAttempts:    attemptCount,
+		MaxReconnectAttempts: maxAttempts,
+		AttemptsExhausted:    attemptCount >= maxAttempts && maxAttempts > 0,
+		LifecycleGeneration:  lifecycleGeneration,
+	}
+}
+
+// RecordStreamResolutionAttempt updates stream resolution metrics with an attempt outcome.
+// failureClass may be one of: "timeout", "busy", "other", or "" (success).
+func RecordStreamResolutionAttempt(guildID uint64, succeeded bool, failureClass string) {
+	Collector.mu.Lock()
+	defer Collector.mu.Unlock()
+
+	m, exists := Collector.resolutionMetrics[guildID]
+	if !exists {
+		m = &StreamResolutionMetrics{
+			GuildID: guildID,
+		}
+		Collector.resolutionMetrics[guildID] = m
+	}
+
+	m.Timestamp = time.Now().UTC()
+	m.TotalAttempts++
+
+	if succeeded {
+		m.SuccessCount++
+		m.LastAttemptOK = true
+		m.LastFailureClass = ""
+	} else {
+		m.LastAttemptOK = false
+		m.LastFailureClass = failureClass
+		switch failureClass {
+		case "timeout":
+			m.TimeoutCount++
+		case "busy":
+			m.BusyRetries++
+		case "other":
+			m.OtherFailures++
+		}
+	}
+	m.LastAttemptTime = time.Now().UTC()
+}
+
+// RecordStreamResolutionMetrics directly updates all metrics for a guild at once.
+// Useful when capturing a full snapshot of current state.
+func RecordStreamResolutionMetrics(guildID uint64, totalAttempts, successCount, timeoutCount, busyRetries, otherFailures int, lastOK bool, lastFailureClass string) {
+	Collector.mu.Lock()
+	defer Collector.mu.Unlock()
+
+	m := &StreamResolutionMetrics{
+		Timestamp:         time.Now().UTC(),
+		GuildID:           guildID,
+		TotalAttempts:     totalAttempts,
+		SuccessCount:      successCount,
+		TimeoutCount:      timeoutCount,
+		BusyRetries:       busyRetries,
+		OtherFailures:     otherFailures,
+		LastAttemptTime:   time.Now().UTC(),
+		LastAttemptOK:     lastOK,
+		LastFailureClass:  lastFailureClass,
+	}
+	Collector.resolutionMetrics[guildID] = m
+}
