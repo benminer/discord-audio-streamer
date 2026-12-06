@@ -25,6 +25,13 @@ const (
 	StreamResolutionTimeout Event = "stream_resolution_timeout"
 	StreamResolutionBusy Event = "stream_resolution_busy"
 	StreamResolutionFailed  Event = "stream_resolution_failed"
+
+	// Frame send failures with reason categorization (audio/player.go call sites)
+	FrameSendFailureNormal     Event = "frame_send_failure:normal"      // Sending regular song frames
+	FrameSendFailureFade       Event = "frame_send_failure:fade"        // Sending fade-out frames
+	FrameSendFailurePauseDrain Event = "frame_send_failure:pause_drain" // Waiting for pause fade to drain
+	FrameSendFailureTransition Event = "frame_send_failure:transition"  // Sending transition/announcement frames
+	FrameSendFailureCompletion Event = "frame_send_failure:completion"  // Waiting for final frames to drain
 )
 
 const maxFileBytes int64 = 1 << 20
@@ -89,7 +96,9 @@ func (j *Journal) Record(event Event, attempt int) error {
 func (j *Journal) record(e entry) error {
 	switch e.Event {
 	case VoiceUnready, RecoveryAttempt, RecoverySucceeded, RecoveryFailed,
-		StreamResolutionOK, StreamResolutionTimeout, StreamResolutionBusy, StreamResolutionFailed:
+		StreamResolutionOK, StreamResolutionTimeout, StreamResolutionBusy, StreamResolutionFailed,
+		FrameSendFailureNormal, FrameSendFailureFade, FrameSendFailurePauseDrain,
+		FrameSendFailureTransition, FrameSendFailureCompletion:
 	default:
 		return errors.New("unknown diagnostic event")
 	}
