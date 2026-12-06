@@ -1,6 +1,7 @@
 package audio
 
 import (
+	"beatbot/diagnostics"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -249,6 +250,8 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 						p.notifyStopSilenced(ctx, epoch, data.VideoID, voiceChannel, false)
 						return nil
 					}
+					// Record fade frame send failure: reason + channel depth/capacity.
+					diagnostics.RecordFrameSendFailure(epoch, "fade", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -292,6 +295,8 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 					if !paused {
 						continue
 					}
+					// Record pause drain failure: reason + channel depth/capacity.
+					diagnostics.RecordFrameSendFailure(epoch, "pause_drain", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -329,7 +334,7 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 				p.setActiveCanPause(false)
 				if p.ttsConsumer != nil && !p.stopping.Load() {
 					if tts := p.ttsConsumer.ConsumeTTS(); tts != nil {
-						if !p.playTransition(ctx, tts, voiceChannel, stop) {
+						if !p.playTransition(ctx, tts, voiceChannel, stop, epoch) {
 							if p.stopping.Load() && ctx.Err() == nil {
 								p.notifyStopSilenced(ctx, epoch, data.VideoID, voiceChannel, true)
 								return nil
@@ -346,6 +351,8 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 						p.notifyStopSilenced(ctx, epoch, data.VideoID, voiceChannel, true)
 						return nil
 					}
+					// Record completion drain failure: reason + channel depth/capacity.
+					diagnostics.RecordFrameSendFailure(epoch, "completion", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
 					p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 					return nil
 				}
@@ -435,6 +442,9 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 				// can transmit the existing five-frame fade.
 				continue
 			}
+			// Record frame send failure to durable journal: reason + channel depth/capacity.
+			// Guild ID not available in Player; use epoch as correlation.
+			diagnostics.RecordFrameSendFailure(epoch, "normal", len(voiceChannel.OpusSend), cap(voiceChannel.OpusSend))
 			p.notifyVoiceFailure(ctx, epoch, data.VideoID)
 			span.Status = sentry.SpanStatusCanceled
 			return nil
@@ -609,7 +619,7 @@ func amplifySamples(buf []int16, factor float64) {
 }
 
 // playTransition appends speech after the final music frame without discarding audio.
-func (p *Player) playTransition(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, stop <-chan struct{}) bool {
+func (p *Player) playTransition(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, stop <-chan struct{}, epoch uint64) bool {
 	frameBuf := make([]int16, 960*2)
 	opusBuf := make([]byte, 960*4)
 	ticker := time.NewTicker(20 * time.Millisecond)
@@ -626,6 +636,8 @@ func (p *Player) playTransition(ctx context.Context, tts *TTSPlayback, vc *disco
 		}
 		frame := append([]byte(nil), opusBuf[:encoded]...)
 		if !safeSendOpusStop(vc, stop, ctx.Done(), frame) {
+			// Record transition frame send failure: reason + channel depth/capacity.
+			diagnostics.RecordFrameSendFailure(epoch, "transition", len(vc.OpusSend), cap(vc.OpusSend))
 			return false
 		}
 		<-ticker.C
@@ -779,7 +791,7 @@ func (p *Player) PlayAnnouncementWithEpoch(ctx context.Context, tts *TTSPlayback
 	case <-stop:
 		return nil
 	}
-	if p.playTransition(ctx, tts, vc, stop) {
+	if p.playTransition(ctx, tts, vc, stop, epoch) {
 		waitForOpusDrain(ctx, stop, vc)
 	}
 	return ctx.Err()
