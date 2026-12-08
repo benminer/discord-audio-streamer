@@ -233,6 +233,27 @@ func run(ctx context.Context) error {
 		})
 	})
 
+	registerDiscordInteractionRoute(router, manager)
+
+	port := appConfig.Config.Options.Port
+	if port == "" {
+		port = "8080"
+	}
+
+	if appConfig.Config.Tunnel.IsCloudflare() {
+		log.Infof("Using Cloudflare Tunnel at %s", appConfig.Config.Tunnel.CloudflareTunnelURL)
+		router.SetTrustedProxies([]string{"127.0.0.1", "localhost"})
+		log.Infof("Starting server on :%s (Cloudflare tunnel handles external traffic)", port)
+		return router.Run(":" + port)
+	}
+
+	router.SetTrustedProxies([]string{"127.0.0.1", "localhost"})
+
+	log.Infof("Starting server on :%s", port)
+	return router.Run(":" + port)
+}
+
+func registerDiscordInteractionRoute(router *gin.Engine, manager *handlers.Manager) {
 	router.POST("/discord/interactions", func(c *gin.Context) {
 		signature := c.GetHeader("X-Signature-Ed25519")
 		timestamp := c.GetHeader("X-Signature-Timestamp")
@@ -252,6 +273,11 @@ func run(ctx context.Context) error {
 		}
 
 		interaction, err := manager.ParseInteraction(bodyBytes)
+		if err != nil {
+			log.Errorf("Error parsing interaction: %v", err)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to parse interaction"})
+			return
+		}
 
 		if interaction.Type == 1 {
 			c.JSON(http.StatusOK, gin.H{
@@ -260,30 +286,7 @@ func run(ctx context.Context) error {
 			return
 		}
 
-		if err != nil {
-			log.Errorf("Error parsing interaction: %v", err)
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Failed to parse interaction"})
-			return
-		}
-
 		response := manager.HandleInteraction(interaction)
 		c.JSON(http.StatusOK, response)
 	})
-
-	port := appConfig.Config.Options.Port
-	if port == "" {
-		port = "8080"
-	}
-
-	if appConfig.Config.Tunnel.IsCloudflare() {
-		log.Infof("Using Cloudflare Tunnel at %s", appConfig.Config.Tunnel.CloudflareTunnelURL)
-		router.SetTrustedProxies([]string{"127.0.0.1", "localhost"})
-		log.Infof("Starting server on :%s (Cloudflare tunnel handles external traffic)", port)
-		return router.Run(":" + port)
-	}
-
-	router.SetTrustedProxies([]string{"127.0.0.1", "localhost"})
-
-	log.Infof("Starting server on :%s", port)
-	return router.Run(":" + port)
 }
