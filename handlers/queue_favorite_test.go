@@ -31,10 +31,13 @@ type capturingTransport struct {
 func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(req.Body)
 	payload := string(body)
-	t.payloads <- payload
+	// Record the event BEFORE publishing the payload: a receiver that observes
+	// the payload must also observe the send event, so ordering assertions that
+	// read the event log after receiving cannot miss the "followup" record.
 	if t.onSend != nil {
 		t.onSend(payload)
 	}
+	t.payloads <- payload
 	return &http.Response{
 		StatusCode: 200,
 		Body:       io.NopCloser(strings.NewReader(`{}`)),
@@ -136,6 +139,7 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 		staleLookup     bool
 		dbError         bool
 		blockDuringJoin bool
+		secondReadError bool
 		setup           func(db *database.Database)
 	}{
 		{
@@ -204,6 +208,17 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 			wantPayload: "Song 1** is blocked from playing.",
 			wantEnqueue: false,
 		},
+		{
+			name:            "Blocked-list error on revalidation",
+			index:           1,
+			voiceState:      &discord.VoiceState{ChannelID: "vc-1"},
+			secondReadError: true,
+			setup: func(db *database.Database) {
+				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+			},
+			wantPayload: "Couldn't verify the blocked-song list right now",
+			wantEnqueue: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -225,12 +240,26 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 				}
 			}
 			if tt.blockDuringJoin {
-				// Unblocked at admission, blocked by the time of revalidation.
+				// Unblocked at admission; a concurrent /neverplay commits a real
+				// block in the database before the revalidation read.
+				calls := 0
+				f.manager.blockedVideoLookup = func(guildID string) (map[string]bool, error) {
+					calls++
+					if calls >= 2 {
+						if err := f.db.BlockVideo(guildID, "v1", "Song 1", "url1"); err != nil {
+							return nil, err
+						}
+					}
+					return f.db.GetBlockedVideoIDs(guildID)
+				}
+			}
+			if tt.secondReadError {
+				// Admission read succeeds (unblocked); the revalidation read fails.
 				calls := 0
 				f.manager.blockedVideoLookup = func(string) (map[string]bool, error) {
 					calls++
 					if calls >= 2 {
-						return map[string]bool{"v1": true}, nil
+						return nil, errors.New("blocked-list lookup failed on recheck")
 					}
 					return map[string]bool{}, nil
 				}
