@@ -235,6 +235,136 @@ func (manager *Manager) handleFavorites(interaction *Interaction) Response {
 	return Response{Type: 4, Data: ResponseData{Content: sb.String()}}
 }
 
+// favoriteIndexLimit caps how many favorites a song_number can address. It
+// matches the 25-item limit already used by /favorites and /unfavorite.
+const favoriteIndexLimit = 25
+
+// favoriteQueueOption extracts the optional 1-based favorite index from the
+// /favorites song_number option. The boolean reports whether the option was
+// supplied at all; an unparseable value is returned as index 0 so the caller
+// can surface the same out-of-range error as /unfavorite.
+func favoriteQueueOption(interaction *Interaction) (int, bool) {
+	for _, opt := range interaction.Data.Options {
+		if opt.Name == "song_number" {
+			n, err := strconv.Atoi(opt.Value)
+			if err != nil {
+				return 0, true
+			}
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// handleQueueFavorite queues a single saved favorite selected by its 1-based
+// index in the user's /favorites list. It re-resolves the current video
+// metadata instead of trusting the stored title/URL, refuses guild-blocked
+// videos, and honors the same voice-channel preconditions as the normal
+// /queue flow. It runs asynchronously (deferred interaction) so the YouTube
+// lookup and voice join never blow Discord's 3s response limit.
+func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *sentry.Span, interaction *Interaction, index int) {
+	defer func() {
+		if err := recover(); err != nil {
+			sentryhelper.CaptureException(ctx, fmt.Errorf("panic in handleQueueFavorite: %v", err))
+			transaction.Status = sentry.SpanStatusInternalError
+		}
+		transaction.Finish()
+	}()
+
+	db := manager.Controller.GetDB()
+	if db == nil {
+		manager.SendError(interaction, "Database is not available.", true)
+		return
+	}
+
+	userID := interaction.Member.User.ID
+	records, err := db.GetFavorites(userID, interaction.GuildID, favoriteIndexLimit)
+	if err != nil {
+		log.Errorf("Error fetching favorites for queue: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Failed to fetch favorites.", true)
+		return
+	}
+
+	if index < 1 || index > len(records) {
+		// Same wording as /unfavorite's out-of-range path.
+		manager.SendError(interaction, "That number isn't in your favorites list.", true)
+		return
+	}
+
+	videoID := records[index-1].VideoID
+	if videoID == "" {
+		manager.SendError(interaction, "That favorite has no video reference. Try saving it again while it plays.", true)
+		return
+	}
+
+	// Refresh metadata: the stored title/URL may be stale or the video removed.
+	videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID)
+	if !ok {
+		return
+	}
+
+	// Fail closed: if the blocked list cannot be read we must not risk playing a
+	// blocked video, so surface the failure instead of assuming unblocked. The
+	// blockedVideoLookup seam lets tests force this failure without a raw DB hook.
+	var blocked map[string]bool
+	if manager.blockedVideoLookup != nil {
+		blocked, err = manager.blockedVideoLookup(interaction.GuildID)
+	} else {
+		blocked, err = db.GetBlockedVideoIDs(interaction.GuildID)
+	}
+	if err != nil {
+		log.Errorf("Error checking blocked videos: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		return
+	}
+	if blocked[videoResponse.VideoID] {
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		return
+	}
+
+	// Same voice-channel preconditions as the normal /queue flow.
+	voiceState, err := manager.getMemberVoiceState(&interaction.Member.User.ID, &interaction.GuildID)
+	if err != nil {
+		log.Errorf("Error getting voice state: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Error getting voice state: "+err.Error(), true)
+		return
+	}
+
+	if voiceState == nil {
+		manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", true)
+		return
+	}
+
+	player := manager.getPlayer(interaction.GuildID)
+
+	if player.ShouldJoinVoice(voiceState.ChannelID) {
+		err := player.JoinVoiceChannel(interaction.Member.User.ID)
+		if err != nil {
+			errStr := err.Error()
+			if errStr == "voice state not found" {
+				manager.SendFollowup(ctx, interaction, "", "You gotta join a voice channel first!", true)
+				return
+			}
+			sentryhelper.CaptureException(ctx, err)
+			manager.SendError(interaction, "Error joining voice channel: "+errStr, true)
+			return
+		}
+	}
+
+	// Enqueue, then acknowledge. Add returns no acceptance result, so this only
+	// reports the enqueue attempt; a planned lifecycle readiness token will
+	// confirm acceptance separately (it is unrelated to the item's streamReady
+	// channel, which only signals stream resolution). addTrackToQueue reuses the
+	// existing enqueueTrack seam so this path is observable in tests.
+	manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
+
+	// Deterministic confirmation (no AI) so the reply always names the queued song.
+	manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("🎵 Queued **%s** from your favorites.", videoResponse.Title), false)
+}
+
 func (manager *Manager) handleUnfavorite(interaction *Interaction) Response {
 	db := manager.Controller.GetDB()
 	if db == nil {
