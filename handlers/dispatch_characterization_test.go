@@ -99,6 +99,7 @@ func TestHandleInteractionType3InvalidCustomID(t *testing.T) {
 // of the ack relative to the followup.
 func TestHandleInteractionHelpIsDeferredType5(t *testing.T) {
 	config.NewConfig()
+	config.Config.Gemini.Enabled = false
 
 	sent := make(chan string, 1)
 	manager := &Manager{
