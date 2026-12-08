@@ -658,57 +658,6 @@ func TestListenForPlaybackEventsHandlesPlaybackErrorWithNilInteraction(t *testin
 	}
 }
 
-// TestResetReinitializesStopChannels verifies the contract that after Reset()
-// all stop channels are non-nil and usable — i.e., ready for the next round
-// of listenFor*Events() goroutines. We test this by checking we can send to
-// the remade channels without blocking (buffered or receiver expected).
-func TestResetReinitializesStopChannels(t *testing.T) {
-	// Simulate the remake portion of Reset() without the full Discord machinery
-	queueStop := make(chan struct{})
-	playbackStop := make(chan struct{})
-	loadStop := make(chan struct{})
-
-	// Simulate stop signals (non-blocking)
-	select {
-	case queueStop <- struct{}{}:
-	default:
-	}
-	select {
-	case playbackStop <- struct{}{}:
-	default:
-	}
-	select {
-	case loadStop <- struct{}{}:
-	default:
-	}
-
-	// Remake
-	queueStop = make(chan struct{})
-	playbackStop = make(chan struct{})
-	loadStop = make(chan struct{})
-
-	if queueStop == nil || playbackStop == nil || loadStop == nil {
-		t.Error("remade stop channels must not be nil")
-	}
-
-	// Verify the remade channels are fresh (no stale signals)
-	select {
-	case <-queueStop:
-		t.Error("remade queueStop should have no pending signal")
-	default:
-	}
-	select {
-	case <-playbackStop:
-		t.Error("remade playbackStop should have no pending signal")
-	default:
-	}
-	select {
-	case <-loadStop:
-		t.Error("remade loadStop should have no pending signal")
-	default:
-	}
-}
-
 // TestPlayNextNilStreamNoPanic verifies that playNext does not panic
 // when WaitForStreamURL times out and Stream remains nil.
 func TestPlayNextNilStreamNoPanic(t *testing.T) {
