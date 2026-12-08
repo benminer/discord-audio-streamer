@@ -3,14 +3,33 @@ package applemusic
 import (
 	"context"
 	"errors"
+	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 
 	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
 )
 
+// Apple storefront country codes are ISO 3166-1 alpha-2, and Apple Music
+// numeric IDs (artist, album, track) are all digits. Both are validated before
+// they are interpolated into a scraped URL so a malformed URL cannot redirect
+// the request elsewhere.
+var (
+	appleCountryCodeRegex = regexp.MustCompile(`^[a-z]{2}$`)
+	appleNumericIDRegex   = regexp.MustCompile(`^\d+$`)
+)
+
 // GetTrack fetches track metadata from Apple Music
 func GetTrack(ctx context.Context, country, albumID, trackID string) (*TrackInfo, error) {
+	return getTrackWithClient(ctx, httpClient, country, albumID, trackID)
+}
+
+// getTrackWithClient fetches track metadata using the supplied HTTP client, so
+// callers that must stay on a bounded, redirect-restricted client (artist
+// top-song resolution) can avoid the shared one.
+func getTrackWithClient(ctx context.Context, client *http.Client, country, albumID, trackID string) (*TrackInfo, error) {
 	log.Tracef("Fetching track from Apple Music: country=%s, album=%s, track=%s", country, albumID, trackID)
 
 	// Start span for Sentry performance monitoring
@@ -32,7 +51,7 @@ func GetTrack(ctx context.Context, country, albumID, trackID string) (*TrackInfo
 		return nil, err
 	}
 
-	trackInfo, err := scrapeTrackInfo(ctx, country, albumID, trackID)
+	trackInfo, err := scrapeTrackInfo(ctx, client, maxTrackPageBytes, country, albumID, trackID)
 	if err != nil {
 		log.Errorf("Failed to fetch Apple Music track: %v", err)
 		sentry.CaptureException(err)
@@ -147,9 +166,63 @@ func GetPlaylistTracks(ctx context.Context, country, playlistID string, limit in
 	return playlistResult, nil
 }
 
-// GetArtistTopSongs fetches top songs for an artist from Apple Music
-// Phase 3 - Not implemented yet
-func GetArtistTopSongs(ctx context.Context, country, artistID string) ([]TrackInfo, error) {
-	log.Warnf("GetArtistTopSongs not yet implemented for artist %s", artistID)
-	return nil, errors.New("artist top songs not implemented yet")
+// GetArtistTopSongs fetches an artist's top songs from Apple Music
+func GetArtistTopSongs(ctx context.Context, country, artistID string) (*ArtistTopSongs, error) {
+	log.Tracef("Fetching artist top songs from Apple Music: country=%s, artist=%s", country, artistID)
+
+	span := sentry.StartSpan(ctx, "applemusic.get_artist_top_songs")
+	span.Description = "Get artist top songs from Apple Music via web scraping"
+	span.SetTag("country", country)
+	span.SetTag("artist_id", artistID)
+	defer span.Finish()
+
+	if country == "" {
+		country = "us"
+	}
+	country = strings.ToLower(strings.TrimSpace(country))
+	if !appleCountryCodeRegex.MatchString(country) {
+		err := errors.New("invalid country code")
+		sentry.CaptureException(err)
+		span.Status = sentry.SpanStatusInvalidArgument
+		return nil, err
+	}
+	if artistID == "" {
+		err := errors.New("artistID is required")
+		sentry.CaptureException(err)
+		span.Status = sentry.SpanStatusInvalidArgument
+		return nil, err
+	}
+	artistID = strings.TrimSpace(artistID)
+	if !appleNumericIDRegex.MatchString(artistID) {
+		err := errors.New("invalid artist ID")
+		sentry.CaptureException(err)
+		span.Status = sentry.SpanStatusInvalidArgument
+		return nil, err
+	}
+
+	// Bound the whole request; the track-resolution phase has its own deadline.
+	ctx, cancel := context.WithTimeout(ctx, artistRequestTimeout)
+	defer cancel()
+
+	result, err := scrapeArtistTopSongs(ctx, country, artistID)
+	if err != nil {
+		log.Errorf("Failed to fetch Apple Music artist top songs: %v", err)
+		sentry.CaptureException(err)
+		span.Status = sentry.SpanStatusInternalError
+		return nil, err
+	}
+
+	if result == nil || len(result.Tracks) == 0 {
+		err := errors.New("artist has no playable top songs")
+		log.Warnf("Artist %s has no top songs", artistID)
+		sentry.CaptureException(err)
+		span.Status = sentry.SpanStatusNotFound
+		return nil, err
+	}
+
+	log.Debugf("Successfully fetched %d top songs for Apple Music artist %s", len(result.Tracks), artistID)
+	span.Status = sentry.SpanStatusOK
+	span.SetData("tracks_count", len(result.Tracks))
+
+	return result, nil
 }

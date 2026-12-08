@@ -1,0 +1,12 @@
+<!-- Ambiguous serialized Top Songs IDs plus an HTML Top Songs decoy: scraper must not fall back. -->
+<!doctype html><html><body>
+<script type="application/json" id="serialized-server-data">
+[{"data":{"sections":[
+ {"id":"artists_271256_default.marker.TopSongs-TrackLockupSection","itemKind":"trackLockup","items":[{"id":"101","title":"Serialized One","contentDescriptor":{"kind":"song","url":"https://music.apple.com/us/album/a/10?i=101"}}]},
+ {"id":"artists_271256_default.marker.TopSongs-TrackLockupSection","itemKind":"trackLockup","items":[{"id":"102","title":"Serialized Two","contentDescriptor":{"kind":"song","url":"https://music.apple.com/us/album/b/20?i=102"}}]}
+]} }]
+</script>
+<section aria-label="Top Songs">
+  <div class="track-list-item"><span class="track-title">HTML Decoy Song</span><span class="artist-name">Wrong Artist</span></div>
+</section>
+</body></html>

@@ -206,9 +206,9 @@ func (manager *Manager) QueryAndQueue(ctx context.Context, transaction *sentry.S
 			return
 		}
 
-		// Handle artists (Phase 3 - not implemented yet)
+		// Handle artists
 		if appleMusicReq.ArtistID != "" {
-			manager.SendFollowup(ctx, interaction, "", "Apple Music artists are coming soon!", true)
+			manager.handleAppleMusicArtist(ctx, interaction, player, appleMusicReq)
 			return
 		}
 

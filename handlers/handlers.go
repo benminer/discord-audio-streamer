@@ -15,6 +15,7 @@ import (
 	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
 
+	"beatbot/applemusic"
 	"beatbot/config"
 	"beatbot/controller"
 	"beatbot/gemini"
@@ -105,6 +106,13 @@ type Manager struct {
 
 	youtubeVideoLookup    func(context.Context, string) (youtube.VideoResponse, error)
 	youtubePlaylistLookup func(context.Context, string, int) (*youtube.PlaylistResult, error)
+
+	// appleMusicArtistLookup resolves an Apple Music artist's top songs. Tests
+	// override it to exercise the artist queue flow without hitting Apple Music.
+	appleMusicArtistLookup func(context.Context, string, string) (*applemusic.ArtistTopSongs, error)
+	// youtubeSearch performs a single YouTube search. Tests override it to
+	// exercise collection partial-failure handling without hitting YouTube.
+	youtubeSearch func(context.Context, string) []youtube.VideoResponse
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
