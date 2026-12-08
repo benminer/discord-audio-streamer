@@ -19,6 +19,7 @@ import (
 	"beatbot/applemusic"
 	"beatbot/config"
 	"beatbot/controller"
+	"beatbot/database"
 	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
@@ -183,6 +184,10 @@ type Manager struct {
 	// to exercise the blocked-list failure path without a raw database hook. Nil
 	// reads from the controller's database.
 	blockedVideoLookup func(guildID string) (map[string]bool, error)
+	// dbLookup resolves the database. Tests override it to supply a database
+	// without constructing a real Controller (which opens a Discord session).
+	// Nil uses Controller.GetDB.
+	dbLookup func() *database.Database
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
@@ -468,6 +473,13 @@ func (manager *Manager) getPlayer(guildID string) *controller.GuildPlayer {
 		return manager.playerLookup(guildID)
 	}
 	return manager.Controller.GetPlayer(guildID)
+}
+
+func (manager *Manager) getDB() *database.Database {
+	if manager.dbLookup != nil {
+		return manager.dbLookup()
+	}
+	return manager.Controller.GetDB()
 }
 
 func (manager *Manager) SendRequest(interaction *Interaction, content string, ephemeral bool) {

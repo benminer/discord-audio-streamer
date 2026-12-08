@@ -8,25 +8,33 @@ import (
 	"beatbot/discord"
 	"beatbot/youtube"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/getsentry/sentry-go"
 )
 
-// CapturingTransport captures the JSON payload sent in the request body.
-type CapturingTransport struct {
-	CapturedPayloads chan string
+// capturingTransport records outgoing followup payloads and reports each send.
+type capturingTransport struct {
+	payloads chan string
+	onSend   func(string)
 }
 
-func (t *CapturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(req.Body)
-	t.CapturedPayloads <- string(body)
+	payload := string(body)
+	t.payloads <- payload
+	if t.onSend != nil {
+		t.onSend(payload)
+	}
 	return &http.Response{
 		StatusCode: 200,
 		Body:       io.NopCloser(strings.NewReader(`{}`)),
@@ -41,170 +49,274 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func setupTestManager() (*Manager, *database.Database, *controller.Controller, chan string) {
+// testFixture is an offline Manager: no Controller (which would open a live
+// Discord session) and no real player (whose background goroutines read global
+// config). Database, lookups and the player are injected through the seams.
+type testFixture struct {
+	manager  *Manager
+	db       *database.Database
+	payloads chan string
+
+	mu     sync.Mutex
+	events []string
+}
+
+func newTestFixture() *testFixture {
 	db, err := database.New()
 	if err != nil {
 		panic(err)
 	}
-
-	ctrl, err := controller.NewController(db)
-	if err != nil {
-		panic(err)
+	f := &testFixture{db: db, payloads: make(chan string, 16)}
+	voiceChannelID := "vc-1"
+	fakePlayer := &controller.GuildPlayer{
+		Queue:           &controller.GuildQueue{},
+		Player:          &audio.Player{},
+		VoiceConnection: &discordgo.VoiceConnection{},
+		VoiceChannelID:  &voiceChannelID,
 	}
-
-	payloads := make(chan string, 10)
-	manager := &Manager{
-		AppID:      "test-app",
-		Controller: ctrl,
-		Hints:      NewHints(),
+	f.manager = &Manager{
+		AppID:    "test-app",
+		Hints:    NewHints(),
+		dbLookup: func() *database.Database { return db },
 		followupClient: &http.Client{
-			Transport: &CapturingTransport{CapturedPayloads: payloads},
+			Transport: &capturingTransport{payloads: f.payloads, onSend: func(string) { f.record("followup") }},
+		},
+		playerLookup: func(string) *controller.GuildPlayer { return fakePlayer },
+		youtubeVideoLookup: func(_ context.Context, id string) (youtube.VideoResponse, error) {
+			return youtube.VideoResponse{VideoID: id, Title: "Song 1"}, nil
+		},
+		GetMemberVoiceStateFunc: func(*string, *string) (*discord.VoiceState, error) {
+			return &discord.VoiceState{ChannelID: "vc-1"}, nil
+		},
+		enqueueTrack: func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
+			f.record("enqueue")
 		},
 	}
-	return manager, db, ctrl, payloads
+	return f
+}
+
+func (f *testFixture) record(event string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, event)
+}
+
+func (f *testFixture) eventOrder() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.events...)
+}
+
+func (f *testFixture) enqueueCount() int {
+	n := 0
+	for _, e := range f.eventOrder() {
+		if e == "enqueue" {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *testFixture) waitPayload(timeout time.Duration) string {
+	select {
+	case p := <-f.payloads:
+		return p
+	case <-time.After(timeout):
+		return ""
+	}
 }
 
 func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 	tests := []struct {
-		name        string
-		index       int
-		voiceState  *discord.VoiceState
-		wantPayload string
-		wantEnqueue bool
-		dbError     bool
-		setup       func(manager *Manager, db *database.Database)
+		name            string
+		index           int
+		voiceState      *discord.VoiceState
+		wantPayload     string
+		wantEnqueue     bool
+		staleLookup     bool
+		dbError         bool
+		blockDuringJoin bool
+		setup           func(db *database.Database)
 	}{
 		{
 			name:        "Out of range index",
 			index:       99,
 			voiceState:  &discord.VoiceState{ChannelID: "vc-1"},
 			wantPayload: "That number isn't in your favorites list.",
-			wantEnqueue: false,
 		},
 		{
 			name:       "User not in voice channel",
 			index:      1,
 			voiceState: nil,
-			setup: func(manager *Manager, db *database.Database) {
+			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
 			wantPayload: "Join a voice channel first! 🎤",
-			wantEnqueue: false,
 		},
 		{
 			name:       "Blocked video",
 			index:      1,
 			voiceState: &discord.VoiceState{ChannelID: "vc-1"},
-			setup: func(manager *Manager, db *database.Database) {
+			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 				db.BlockVideo("test-guild", "v1", "Song 1", "url1")
 			},
 			wantPayload: "Song 1** is blocked from playing.",
-			wantEnqueue: false,
 		},
 		{
 			name:       "Valid enqueue",
 			index:      1,
 			voiceState: &discord.VoiceState{ChannelID: "vc-1"},
-			setup: func(manager *Manager, db *database.Database) {
+			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
 			wantPayload: "Queued **Song 1** from your favorites.",
 			wantEnqueue: true,
 		},
 		{
-			name:       "Stale video",
-			index:      1,
-			voiceState: &discord.VoiceState{ChannelID: "vc-1"},
-			setup: func(manager *Manager, db *database.Database) {
+			name:        "Stale video",
+			index:       1,
+			voiceState:  &discord.VoiceState{ChannelID: "vc-1"},
+			staleLookup: true,
+			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
 			wantPayload: "Couldn't fetch that video's details.",
-			wantEnqueue: false,
 		},
 		{
 			name:       "Blocked-list DB error",
 			index:      1,
 			voiceState: &discord.VoiceState{ChannelID: "vc-1"},
 			dbError:    true,
-			setup: func(manager *Manager, db *database.Database) {
+			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
 			wantPayload: "Couldn't verify the blocked-song list right now",
+		},
+		{
+			name:            "Blocked during voice join (revalidated)",
+			index:           1,
+			voiceState:      &discord.VoiceState{ChannelID: "vc-1"},
+			blockDuringJoin: true,
+			setup: func(db *database.Database) {
+				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+			},
+			wantPayload: "Song 1** is blocked from playing.",
 			wantEnqueue: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			manager, db, _, payloads := setupTestManager()
-			defer db.Close()
-
-			userID := "test-user"
-			guildID := "test-guild"
+			f := newTestFixture()
+			defer f.db.Close()
 
 			if tt.setup != nil {
-				tt.setup(manager, db)
+				tt.setup(f.db)
 			}
-
-			enqueued := false
-			manager.enqueueTrack = func(ctx context.Context, player *controller.GuildPlayer, video youtube.VideoResponse, userID, token, appID string) {
-				enqueued = true
-			}
-
-			manager.youtubeVideoLookup = func(ctx context.Context, id string) (youtube.VideoResponse, error) {
-				if tt.name == "Stale video" {
+			if tt.staleLookup {
+				f.manager.youtubeVideoLookup = func(context.Context, string) (youtube.VideoResponse, error) {
 					return youtube.VideoResponse{}, context.DeadlineExceeded
 				}
-				return youtube.VideoResponse{VideoID: id, Title: "Song 1"}, nil
 			}
-
-			manager.GetMemberVoiceStateFunc = func(userId *string, guildId *string) (*discord.VoiceState, error) {
-				return tt.voiceState, nil
-			}
-
 			if tt.dbError {
-				manager.blockedVideoLookup = func(guildID string) (map[string]bool, error) {
+				f.manager.blockedVideoLookup = func(string) (map[string]bool, error) {
 					return nil, errors.New("blocked-list lookup failed")
 				}
 			}
-
-			// Inject a no-goroutine player so the handler never starts the real
-			// player's background listeners (which would race global config).
-			voiceChannelID := "vc-1"
-			fakePlayer := &controller.GuildPlayer{
-				Queue:           &controller.GuildQueue{},
-				Player:          &audio.Player{},
-				VoiceConnection: &discordgo.VoiceConnection{},
-				VoiceChannelID:  &voiceChannelID,
+			if tt.blockDuringJoin {
+				// Unblocked at admission, blocked by the time of revalidation.
+				calls := 0
+				f.manager.blockedVideoLookup = func(string) (map[string]bool, error) {
+					calls++
+					if calls >= 2 {
+						return map[string]bool{"v1": true}, nil
+					}
+					return map[string]bool{}, nil
+				}
 			}
-			manager.playerLookup = func(guildID string) *controller.GuildPlayer {
-				return fakePlayer
+			f.manager.GetMemberVoiceStateFunc = func(*string, *string) (*discord.VoiceState, error) {
+				return tt.voiceState, nil
 			}
 
 			interaction := &Interaction{
-				GuildID: guildID,
-				Member:  MemberData{User: UserData{ID: userID}},
+				GuildID: "test-guild",
+				Member:  MemberData{User: UserData{ID: "test-user"}},
 				Data:    InteractionData{},
 			}
 
 			span := sentry.StartTransaction(context.Background(), "test")
-			manager.handleQueueFavorite(context.Background(), span, interaction, tt.index)
+			f.manager.handleQueueFavorite(context.Background(), span, interaction, tt.index)
 
-			// Drain channel and verify
-			var captured string
-			select {
-			case captured = <-payloads:
-			default:
+			if payload := f.waitPayload(500 * time.Millisecond); !strings.Contains(payload, tt.wantPayload) {
+				t.Errorf("%s: payload = %q, want to contain %q", tt.name, payload, tt.wantPayload)
 			}
-
-			if !strings.Contains(captured, tt.wantPayload) {
-				t.Errorf("%s: Expected payload to contain %q, got: %s", tt.name, tt.wantPayload, captured)
-			}
-
-			if enqueued != tt.wantEnqueue {
-				t.Errorf("%s: Expected enqueue=%v, got=%v", tt.name, tt.wantEnqueue, enqueued)
+			if got := f.enqueueCount() > 0; got != tt.wantEnqueue {
+				t.Errorf("%s: enqueued = %v, want %v", tt.name, got, tt.wantEnqueue)
 			}
 		})
+	}
+}
+
+// TestFavoritesRouteNumericOption exercises the full dispatch path with a
+// numeric JSON song_number and asserts the enqueue happens before the
+// confirmation reply.
+func TestFavoritesRouteNumericOption(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	f.db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+
+	raw := `{"guild_id":"test-guild","member":{"user":{"id":"test-user","username":"tester"}},` +
+		`"data":{"name":"favorites","options":[{"name":"song_number","value":1}]}}`
+	var it Interaction
+	if err := json.Unmarshal([]byte(raw), &it); err != nil {
+		t.Fatalf("unmarshal interaction: %v", err)
+	}
+	if got := it.Data.Options[0].Value; got != "1" {
+		t.Fatalf("numeric option value = %q, want %q", got, "1")
+	}
+
+	resp := f.manager.HandleInteraction(&it)
+	if resp.Type != 5 {
+		t.Fatalf("response type = %d, want 5 (deferred)", resp.Type)
+	}
+
+	payload := f.waitPayload(time.Second)
+	if !strings.Contains(payload, "Queued **Song 1** from your favorites.") {
+		t.Fatalf("payload = %q", payload)
+	}
+	if order := f.eventOrder(); len(order) != 2 || order[0] != "enqueue" || order[1] != "followup" {
+		t.Fatalf("event order = %v, want [enqueue followup]", order)
+	}
+}
+
+// TestFavoritesRouteListingAndInvalidOption covers the option-less listing and
+// a supplied-but-invalid index through dispatch.
+func TestFavoritesRouteListingAndInvalidOption(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	f.db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+
+	var listed Interaction
+	raw := `{"guild_id":"test-guild","member":{"user":{"id":"test-user","username":"tester"}},` +
+		`"data":{"name":"favorites"}}`
+	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
+		t.Fatalf("unmarshal listing interaction: %v", err)
+	}
+	if resp := f.manager.HandleInteraction(&listed); resp.Type != 4 || !strings.Contains(resp.Data.Content, "Your Favorites") {
+		t.Fatalf("listing response = %+v, want sync Type 4 favorites list", resp)
+	}
+
+	var invalid Interaction
+	rawInvalid := `{"guild_id":"test-guild","member":{"user":{"id":"test-user","username":"tester"}},` +
+		`"data":{"name":"favorites","options":[{"name":"song_number","value":"nope"}]}}`
+	if err := json.Unmarshal([]byte(rawInvalid), &invalid); err != nil {
+		t.Fatalf("unmarshal invalid interaction: %v", err)
+	}
+	if resp := f.manager.HandleInteraction(&invalid); resp.Type != 5 {
+		t.Fatalf("invalid option response type = %d, want 5 (deferred)", resp.Type)
+	}
+	if payload := f.waitPayload(time.Second); !strings.Contains(payload, "That number isn't in your favorites list.") {
+		t.Fatalf("invalid option payload = %q", payload)
 	}
 }
