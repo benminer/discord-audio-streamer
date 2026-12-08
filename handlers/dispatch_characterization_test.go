@@ -91,6 +91,30 @@ func TestHandleInteractionType3InvalidCustomID(t *testing.T) {
 	}
 }
 
+// TestHandleInteractionType3GuildMismatch covers the second guard in
+// handleMessageComponent: a well-formed custom_id whose guild does not match the
+// interaction's guild is rejected before any controller access.
+func TestHandleInteractionType3GuildMismatch(t *testing.T) {
+	manager := &Manager{}
+	interaction := &Interaction{
+		Type:    3,
+		GuildID: "guild-b",
+		Data:    InteractionData{CustomID: "np:skip:guild-a"},
+	}
+
+	response := manager.HandleInteraction(interaction)
+
+	if response.Type != 4 {
+		t.Fatalf("type-3 guild-mismatch response type = %d, want 4", response.Type)
+	}
+	if response.Data.Flags != 64 {
+		t.Fatalf("type-3 guild-mismatch flags = %d, want 64 (ephemeral)", response.Data.Flags)
+	}
+	if response.Data.Content != "Guild mismatch" {
+		t.Fatalf("type-3 guild-mismatch content = %q", response.Data.Content)
+	}
+}
+
 // TestHandleInteractionHelpIsDeferredType5 exercises the real deferred `help`
 // route offline. Gemini is disabled by config.NewConfig(), so onHelp falls back
 // to the static help text, and the outgoing followup is captured by the
