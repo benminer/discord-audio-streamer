@@ -38,6 +38,28 @@ type playbackCommand struct {
 
 const playbackCommandBuffer = 32
 
+// PlaybackRequest is an audio-owned, per-admission stop handle. It lets a
+// caller stop exactly one playback admission without stopping a newer one: the
+// handle is only honored while it is still the active admission. RequestStop is
+// safe to call from any goroutine and acquires no Player locks, so it can fence
+// a startup that has been admitted but has not yet bound.
+type PlaybackRequest struct {
+	stopped atomic.Bool
+}
+
+// RequestStop marks this admission stopped. It is lock-free and idempotent.
+func (r *PlaybackRequest) RequestStop() {
+	if r == nil {
+		return
+	}
+	r.stopped.Store(true)
+}
+
+// IsStopped reports whether this admission was explicitly stopped.
+func (r *PlaybackRequest) IsStopped() bool {
+	return r != nil && r.stopped.Load()
+}
+
 type Player struct {
 	diagnosticGuildID          uint64 // set before the player is published
 	Notifications              chan PlaybackNotification
@@ -52,6 +74,7 @@ type Player struct {
 	mutex                      sync.Mutex
 	activeMu                   sync.Mutex
 	activeDone                 chan struct{}
+	activeRequest              *PlaybackRequest // protected by activeMu; exact owning admission
 	stopSignal                 chan struct{}
 	activeEpoch                uint64
 	playbackInvocationSequence uint64 // incremented under activeMu for every playback invocation
@@ -124,6 +147,13 @@ func (p *Player) Play(ctx context.Context, data *LoadResult, voiceChannel *disco
 }
 
 func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChannel *discordgo.VoiceConnection, epoch uint64) error {
+	return p.PlayWithRequest(ctx, data, voiceChannel, epoch, nil)
+}
+
+// PlayWithRequest is the per-admission form of PlayWithEpoch. A non-nil request
+// owns this admission: a request already stopped before bind is refused (never
+// starts), and StopPlaybackRequest stops only this admission.
+func (p *Player) PlayWithRequest(ctx context.Context, data *LoadResult, voiceChannel *discordgo.VoiceConnection, epoch uint64, request *PlaybackRequest) error {
 	// Start tracing span for the playback session
 	span := sentry.StartSpan(ctx, "audio.playback")
 	span.Description = "Audio playback session"
@@ -136,7 +166,19 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 		span.Finish()
 		return err
 	}
+	// Clear the previous invocation's stop state before publishing this
+	// admission. A targeted stop after activeRequest is visible must not be
+	// overwritten by startup initialization.
+	p.stopping.Store(false)
 	p.activeMu.Lock()
+	if request.IsStopped() {
+		// A stop that raced admission must win before any bind or audio output.
+		p.activeMu.Unlock()
+		p.mutex.Unlock()
+		span.Finish()
+		return nil
+	}
+	p.activeRequest = request
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	p.activeDone = done
@@ -168,6 +210,7 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 		close(done)
 		if p.activeDone == done {
 			p.activeDone = nil
+			p.activeRequest = nil
 			p.stopSignal = nil
 			p.activeCommands = nil
 			p.activeCanPause = false
@@ -177,7 +220,6 @@ func (p *Player) PlayWithEpoch(ctx context.Context, data *LoadResult, voiceChann
 	}()
 
 	p.playing.Store(true)
-	p.stopping.Store(false)
 	p.paused.Store(false)
 	p.fadeOutRemaining.Store(0)
 	// Initialize position tracking
@@ -735,6 +777,13 @@ func safeSendOpusStop(vc *discordgo.VoiceConnection, stop, canceled <-chan struc
 		return false
 	default:
 	}
+	// Reject a stop signal already closed at this precheck. A stop that closes
+	// afterward can race a subsequent send select and permit one frame.
+	select {
+	case <-stop:
+		return false
+	default:
+	}
 	select {
 	case vc.OpusSend <- data:
 		return true
@@ -765,12 +814,28 @@ func (p *Player) PlayAnnouncement(tts *TTSPlayback, vc *discordgo.VoiceConnectio
 // PlayAnnouncementWithEpoch participates in the same playback lifetime as songs,
 // so recovery can cancel and wait for a standalone announcement too.
 func (p *Player) PlayAnnouncementWithEpoch(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, epoch uint64) error {
+	return p.PlayAnnouncementWithRequest(ctx, tts, vc, epoch, nil)
+}
+
+// PlayAnnouncementWithRequest is the per-admission form of
+// PlayAnnouncementWithEpoch. A stopped request is refused before bind, and
+// StopPlaybackRequest stops only this announcement admission.
+func (p *Player) PlayAnnouncementWithRequest(ctx context.Context, tts *TTSPlayback, vc *discordgo.VoiceConnection, epoch uint64, request *PlaybackRequest) error {
 	p.mutex.Lock()
 	if err := ctx.Err(); err != nil {
 		p.mutex.Unlock()
 		return err
 	}
+	// Clear the previous invocation's stop state before publishing this
+	// admission, for the same bind/stop ordering as song playback.
+	p.stopping.Store(false)
 	p.activeMu.Lock()
+	if request.IsStopped() {
+		p.activeMu.Unlock()
+		p.mutex.Unlock()
+		return nil
+	}
+	p.activeRequest = request
 	done := make(chan struct{})
 	stop := make(chan struct{})
 	p.activeDone, p.stopSignal, p.activeEpoch = done, stop, epoch
@@ -779,7 +844,6 @@ func (p *Player) PlayAnnouncementWithEpoch(ctx context.Context, tts *TTSPlayback
 	p.activeCommands = nil
 	p.activeCanPause = false
 	p.activeMu.Unlock()
-	p.stopping.Store(false)
 	p.playing.Store(true)
 	p.paused.Store(false)
 	p.fadeOutRemaining.Store(0)
@@ -791,6 +855,7 @@ func (p *Player) PlayAnnouncementWithEpoch(ctx context.Context, tts *TTSPlayback
 		close(done)
 		if p.activeDone == done {
 			p.activeDone = nil
+			p.activeRequest = nil
 			p.stopSignal = nil
 			p.activeCommands = nil
 			p.activeCanPause = false
@@ -825,6 +890,34 @@ func (p *Player) Stop() {
 		p.stopSignal = nil
 	}
 	p.activeMu.Unlock()
+}
+
+// StopPlaybackRequest stops exactly the admission owned by request. If request
+// is not the active admission (not yet bound, already finished, or superseded by
+// a newer admission), only the pre-bind flag is set, so a newer admission is
+// never stopped by a stale handle.
+func (p *Player) StopPlaybackRequest(request *PlaybackRequest) {
+	if request == nil {
+		return
+	}
+	request.RequestStop()
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	if p.activeRequest != request {
+		return
+	}
+	p.stopping.Store(true)
+	if p.stopSignal != nil {
+		close(p.stopSignal)
+		p.stopSignal = nil
+	}
+}
+
+// ActiveInvocation snapshots the currently bound invocation, or zero if idle.
+func (p *Player) ActiveInvocation() uint64 {
+	p.activeMu.Lock()
+	defer p.activeMu.Unlock()
+	return p.activePlaybackInvocationID
 }
 
 // WaitStopped waits until the active playback invocation has released its lock.
