@@ -777,7 +777,8 @@ func safeSendOpusStop(vc *discordgo.VoiceConnection, stop, canceled <-chan struc
 		return false
 	default:
 	}
-	// A closed stop signal wins even when OpusSend has spare buffer space.
+	// Reject a stop signal already closed at this precheck. A stop that closes
+	// afterward can race a subsequent send select and permit one frame.
 	select {
 	case <-stop:
 		return false
