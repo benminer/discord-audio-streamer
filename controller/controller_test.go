@@ -2220,32 +2220,183 @@ func TestListenForLoadEventsRetryRedactsNonTimeoutError(t *testing.T) {
 	}
 }
 
-// TestListenForLoadEventsOn403NeverSendsAMessage verifies the 403
-// classification is preserved (it takes the refresh-and-retry path, not
-// the generic retry message) and — since it never calls Discord at all for
-// this case — trivially cannot leak anything to the user.
-func TestListenForLoadEventsOn403NeverSendsAMessage(t *testing.T) {
-	ct := installCapturingHTTPTransport(t)
+// loadRetryTaskTracker joins the listener's retry task tree without a
+// WaitGroup Add/Wait race. A parent remains counted until it synchronously
+// registers any child through dispatch. Once the listener is joined and the
+// count reaches zero, wait closes registration under the same mutex.
+type loadRetryTaskTracker struct {
+	mu      sync.Mutex
+	active  int
+	nextID  int
+	late    int
+	accept  bool
+	changed chan struct{}
+	before  func(int)
+}
 
+func newLoadRetryTaskTracker(before func(int)) *loadRetryTaskTracker {
+	return &loadRetryTaskTracker{
+		accept:  true,
+		changed: make(chan struct{}),
+		before:  before,
+	}
+}
+
+func (tr *loadRetryTaskTracker) signalLocked() {
+	close(tr.changed)
+	tr.changed = make(chan struct{})
+}
+
+func (tr *loadRetryTaskTracker) dispatch(fn func()) {
+	tr.mu.Lock()
+	if !tr.accept {
+		tr.late++
+		tr.mu.Unlock()
+		// Do not silently lose late work. Run it inline (all production call
+		// sites are outside playbackEventsMu) and make wait report the protocol
+		// violation.
+		fn()
+		return
+	}
+	tr.nextID++
+	id := tr.nextID
+	tr.active++
+	tr.signalLocked()
+	tr.mu.Unlock()
+
+	go func() {
+		defer func() {
+			tr.mu.Lock()
+			tr.active--
+			tr.signalLocked()
+			tr.mu.Unlock()
+		}()
+		if tr.before != nil {
+			tr.before(id)
+		}
+		fn()
+	}()
+}
+
+func (tr *loadRetryTaskTracker) wait(ctx context.Context, listenerDone <-chan struct{}) error {
+	select {
+	case <-listenerDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	for {
+		tr.mu.Lock()
+		if tr.active == 0 {
+			tr.accept = false
+			late := tr.late
+			tr.mu.Unlock()
+			if late != 0 {
+				return fmt.Errorf("%d load retry task(s) registered after task-tree drain", late)
+			}
+			return nil
+		}
+		changed := tr.changed
+		tr.mu.Unlock()
+
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, failure string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal(failure)
+	}
+}
+
+// TestLoadRetryTaskTrackerReportsLateRegistration exercises the closed-gate
+// path: a late task is reported and executed rather than silently discarded.
+func TestLoadRetryTaskTrackerReportsLateRegistration(t *testing.T) {
+	listenerDone := make(chan struct{})
+	close(listenerDone)
+	tracker := newLoadRetryTaskTracker(nil)
+	if err := tracker.wait(context.Background(), listenerDone); err != nil {
+		t.Fatalf("initial empty task tree did not drain: %v", err)
+	}
+	ran := false
+	tracker.dispatch(func() { ran = true })
+	if !ran {
+		t.Fatal("late task was silently dropped")
+	}
+	if err := tracker.wait(context.Background(), listenerDone); err == nil {
+		t.Fatal("late task registration was not reported")
+	}
+}
+
+// TestListenForLoadEventsOn403NeverSendsAMessage verifies that a 403 takes
+// the refresh path, retains the queued item, and emits no followup after the
+// listener and all refresh/play-next descendants have reached quiescence.
+func TestListenForLoadEventsOn403NeverSendsAMessage(t *testing.T) {
+	refreshStarted := make(chan struct{})
+	childStarted := make(chan struct{})
+	releaseChild := make(chan struct{})
+	tracker := newLoadRetryTaskTracker(func(id int) {
+		if id == 2 {
+			close(childStarted)
+			<-releaseChild
+		}
+	})
+
+	itemCtx, cancelItem := context.WithCancel(context.Background())
 	item := &GuildQueueItem{
 		Video:       youtube.VideoResponse{Title: "Secret Song 3", VideoID: "secret-video-3"},
 		MaxAttempts: 3,
-		Context:     context.Background(),
+		Context:     itemCtx,
 		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
 	}
 	p := &GuildPlayer{
 		GuildID:          "g",
 		Queue:            &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
-		Loader:           &audio.Loader{Notifications: make(chan audio.PlaybackNotification, 1)},
+		Loader:           audio.NewLoader(),
 		loadListenerStop: make(chan struct{}),
+		loadListenerDone: make(chan struct{}),
 		playbackState:    newPlaybackState(),
+		streamResolver: func(context.Context, youtube.VideoResponse) (*youtube.YoutubeStream, error) {
+			close(refreshStarted)
+			return nil, errors.New("deterministic refresh failure in test")
+		},
+		loadRetryDispatch: tracker.dispatch,
+	}
+	var followupMu sync.Mutex
+	var followups []*discord.FollowUpRequest
+	p.loadFollowupDispatch = func(req *discord.FollowUpRequest) {
+		followupMu.Lock()
+		defer followupMu.Unlock()
+		followups = append(followups, req)
 	}
 	p.playbackLoads = map[uint64]*GuildQueueItem{1: item}
 	p.playbackItemLoads = map[*GuildQueueItem]uint64{item: 1}
 
-	p.listenForLoadEvents()
-	defer close(p.loadListenerStop)
+	var stopOnce, releaseOnce sync.Once
+	stopListener := func() { stopOnce.Do(func() { close(p.loadListenerStop) }) }
+	release := func() { releaseOnce.Do(func() { close(releaseChild) }) }
+	join := func() error {
+		cancelItem()
+		release()
+		stopListener()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return tracker.wait(ctx, p.loadListenerDone)
+	}
+	t.Cleanup(func() {
+		if err := join(); err != nil {
+			t.Errorf("failed to join 403 listener/task tree during cleanup: %v", err)
+		}
+	})
 
+	p.listenForLoadEvents()
 	fakeErr := fmt.Errorf("403 Forbidden fetching %s", fakeSignedURLSecret)
 	videoID := item.Video.VideoID
 	p.Loader.Notifications <- audio.PlaybackNotification{
@@ -2256,14 +2407,124 @@ func TestListenForLoadEventsOn403NeverSendsAMessage(t *testing.T) {
 		Error:         &fakeErr,
 	}
 
-	// Give it a fair chance to (wrongly) send something, then confirm it never did.
-	time.Sleep(300 * time.Millisecond)
-	if bodies := ct.snapshot(); len(bodies) != 0 {
-		t.Fatalf("a 403 load error sent %d HTTP request(s), want 0 (it should refresh-and-retry silently): %v", len(bodies), bodies)
+	waitForSignal(t, refreshStarted, "403 load error did not enter the test-controlled refresh path")
+	waitForSignal(t, childStarted, "failed refresh did not synchronously register its play-next child")
+
+	// Keep the downstream playNext fixture terminal: an epoch-recovery gate
+	// makes it return before it can start an unrelated load or playback goroutine.
+	p.playbackRecovering.Store(true)
+	release()
+	if err := join(); err != nil {
+		t.Fatalf("listener and 403 retry task tree did not quiesce: %v", err)
 	}
 
-	if got := p.GetQueueSnapshot(); len(got) != 1 {
-		t.Fatalf("expected the item still queued (403 retries, does not remove), got %v", got)
+	followupMu.Lock()
+	gotFollowups := len(followups)
+	followupMu.Unlock()
+	if gotFollowups != 0 {
+		t.Fatalf("403 load error dispatched %d followup(s), want 0", gotFollowups)
+	}
+	if got := p.GetQueueSnapshot(); len(got) != 1 || got[0] != item {
+		t.Fatalf("expected the same item to remain queued after 403 refresh failure, got %#v", got)
+	}
+	if item.LoadAttempts != 1 {
+		t.Fatalf("403 retry load attempts = %d, want 1", item.LoadAttempts)
+	}
+}
+
+// TestListenForLoadEvents403TimeoutCancelsAndJoins verifies a refresh blocked
+// in its resolver is canceled and fully joined after the caller's wait times out.
+func TestListenForLoadEvents403TimeoutCancelsAndJoins(t *testing.T) {
+	refreshStarted := make(chan struct{})
+	releaseResolver := make(chan struct{})
+	tracker := newLoadRetryTaskTracker(nil)
+	itemCtx, cancelItem := context.WithCancel(context.Background())
+	item := &GuildQueueItem{
+		Video:       youtube.VideoResponse{Title: "Secret Song timeout", VideoID: "secret-video-timeout"},
+		MaxAttempts: 3,
+		Context:     itemCtx,
+		Interaction: &GuildQueueItemInteraction{UserID: "u1", InteractionToken: "tok", AppID: "app"},
+	}
+	p := &GuildPlayer{
+		GuildID:          "g",
+		Queue:            &GuildQueue{Items: []*GuildQueueItem{item}, notifications: make(chan QueueEvent, 1)},
+		Loader:           audio.NewLoader(),
+		loadListenerStop: make(chan struct{}),
+		loadListenerDone: make(chan struct{}),
+		playbackState:    newPlaybackState(),
+		streamResolver: func(ctx context.Context, _ youtube.VideoResponse) (*youtube.YoutubeStream, error) {
+			close(refreshStarted)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releaseResolver:
+				return nil, errors.New("released after timeout cleanup")
+			}
+		},
+		loadRetryDispatch: tracker.dispatch,
+	}
+	var followupMu sync.Mutex
+	var followups []*discord.FollowUpRequest
+	p.loadFollowupDispatch = func(req *discord.FollowUpRequest) {
+		followupMu.Lock()
+		defer followupMu.Unlock()
+		followups = append(followups, req)
+	}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: item}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{item: 1}
+
+	var stopOnce, releaseOnce sync.Once
+	stopListener := func() { stopOnce.Do(func() { close(p.loadListenerStop) }) }
+	release := func() { releaseOnce.Do(func() { close(releaseResolver) }) }
+	join := func(ctx context.Context) error { return tracker.wait(ctx, p.loadListenerDone) }
+	t.Cleanup(func() {
+		cancelItem()
+		release()
+		stopListener()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := join(ctx); err != nil {
+			t.Errorf("failed to join timed-out 403 listener/task tree during cleanup: %v", err)
+		}
+	})
+
+	p.listenForLoadEvents()
+	fakeErr := fmt.Errorf("403 Forbidden fetching %s", fakeSignedURLSecret)
+	videoID := item.Video.VideoID
+	p.Loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoadError,
+		PlaybackEpoch: p.playbackEpoch.Load(),
+		LoadRequestID: 1,
+		VideoID:       &videoID,
+		Error:         &fakeErr,
+	}
+	waitForSignal(t, refreshStarted, "403 load error did not enter the blocked resolver")
+	stopListener()
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancelWait()
+	if err := join(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked refresh join error = %v, want deadline exceeded", err)
+	}
+
+	// Timeout cleanup must cancel the resolver, release its test barrier, and
+	// then join both the listener and any retry descendants before returning.
+	cancelItem()
+	release()
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), time.Second)
+	defer cancelCleanup()
+	if err := join(cleanupCtx); err != nil {
+		t.Fatalf("timed-out resolver did not cancel and join: %v", err)
+	}
+
+	followupMu.Lock()
+	gotFollowups := len(followups)
+	followupMu.Unlock()
+	if gotFollowups != 0 {
+		t.Fatalf("timed-out 403 load error dispatched %d followup(s), want 0", gotFollowups)
+	}
+	if got := p.GetQueueSnapshot(); len(got) != 1 || got[0] != item {
+		t.Fatalf("expected the same item to remain queued after canceled refresh, got %#v", got)
 	}
 }
 

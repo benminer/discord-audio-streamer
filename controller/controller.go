@@ -162,20 +162,29 @@ type GuildPlayer struct {
 	queueListenerStop         chan struct{}
 	playbackListenerStop      chan struct{}
 	loadListenerStop          chan struct{}
-	ttsWatcherStop            chan struct{}
-	RadioEnabled              bool
-	RadioTheme                string // user-provided vibe for radio picks, empty = history-based
-	RadioGenre                string // user-provided genre for radio picks, empty = not genre mode
-	RadioArtistName           string // resolved Deezer artist name for artist radio mode
-	RadioArtistID             int    // resolved Deezer artist ID for artist radio mode
-	radioMutex                sync.Mutex
-	radioCandidatePool        []deezer.Track // buffered Deezer tracks for genre/artist radio modes
-	radioCandidatesMu         sync.Mutex
-	radioQueueing             sync.Mutex // held while queueRadioSong is in-flight, prevents double-queue
-	radioStartAnnouncement    *audio.TTSPlayback
-	radioStartMu              sync.Mutex
-	radioStartGen             int64
-	SongHistory               *SongHistory
+	loadListenerDone          chan struct{}
+	// loadRetryDispatch launches a load-retry follow-up task. The nil default is
+	// exactly `go fn()`; tests set it to register and join the work. It is
+	// always called outside playbackEventsMu so a hook never runs under a lock.
+	loadRetryDispatch func(func())
+	// loadFollowupDispatch delivers a load-listener followup. The nil default is
+	// exactly `go discord.SendFollowup(req)`; tests set it to capture requests.
+	// It is always called outside playbackEventsMu so a hook never runs under a lock.
+	loadFollowupDispatch   func(*discord.FollowUpRequest)
+	ttsWatcherStop         chan struct{}
+	RadioEnabled           bool
+	RadioTheme             string // user-provided vibe for radio picks, empty = history-based
+	RadioGenre             string // user-provided genre for radio picks, empty = not genre mode
+	RadioArtistName        string // resolved Deezer artist name for artist radio mode
+	RadioArtistID          int    // resolved Deezer artist ID for artist radio mode
+	radioMutex             sync.Mutex
+	radioCandidatePool     []deezer.Track // buffered Deezer tracks for genre/artist radio modes
+	radioCandidatesMu      sync.Mutex
+	radioQueueing          sync.Mutex // held while queueRadioSong is in-flight, prevents double-queue
+	radioStartAnnouncement *audio.TTSPlayback
+	radioStartMu           sync.Mutex
+	radioStartGen          int64
+	SongHistory            *SongHistory
 
 	CurrentItem      *GuildQueueItem
 	currentItemMutex sync.RWMutex
@@ -1136,15 +1145,46 @@ func (p *GuildPlayer) listenForQueueEvents() {
 	}()
 }
 
+// launchLoadRetryTask dispatches a load-retry follow-up task. The nil default is
+// exactly `go fn()`; tests set loadRetryDispatch to register and join the work.
+// Callers must invoke it outside playbackEventsMu so a hook never runs under a
+// lock.
+func (p *GuildPlayer) launchLoadRetryTask(fn func()) {
+	if p.loadRetryDispatch != nil {
+		p.loadRetryDispatch(fn)
+		return
+	}
+	go fn()
+}
+
+// sendLoadFollowup delivers a load-listener followup. The nil default is exactly
+// `go discord.SendFollowup(req)`; tests set loadFollowupDispatch to capture
+// requests. Callers must invoke it outside playbackEventsMu so a hook never runs
+// under a lock.
+func (p *GuildPlayer) sendLoadFollowup(req *discord.FollowUpRequest) {
+	if p.loadFollowupDispatch != nil {
+		p.loadFollowupDispatch(req)
+		return
+	}
+	go discord.SendFollowup(req)
+}
+
 func (p *GuildPlayer) listenForLoadEvents() {
 	log.Tracef("listening for load events")
+	stop := p.loadListenerStop
+	done := p.loadListenerDone
 	go func() {
+		if done != nil {
+			defer close(done)
+		}
 		for {
 			select {
 			case event, ok := <-p.Loader.Notifications:
 				if !ok {
 					return
 				}
+				var retryTask func()
+				var followupReq *discord.FollowUpRequest
 				func() {
 					p.playbackEventsMu.Lock()
 					defer p.playbackEventsMu.Unlock()
@@ -1222,13 +1262,13 @@ func (p *GuildPlayer) listenForLoadEvents() {
 								}
 
 								if queueItem.Interaction != nil {
-									go discord.SendFollowup(&discord.FollowUpRequest{
+									followupReq = &discord.FollowUpRequest{
 										Token:           queueItem.Interaction.InteractionToken,
 										AppID:           queueItem.Interaction.AppID,
 										UserID:          queueItem.Interaction.UserID,
 										Content:         msg,
 										GenerateContent: false,
-									})
+									}
 								}
 
 								log.Infof("Removed %s from queue after %d failed load attempts",
@@ -1236,7 +1276,7 @@ func (p *GuildPlayer) listenForLoadEvents() {
 							} else {
 								// Check if this is a 403 error - refresh stream URL before retry
 								if strings.Contains(errStr, "403 Forbidden") {
-									go p.refreshStreamForEpoch(queueItem, event.PlaybackEpoch)
+									retryTask = func() { p.refreshStreamForEpoch(queueItem, event.PlaybackEpoch) }
 									return
 
 								} else {
@@ -1253,13 +1293,13 @@ func (p *GuildPlayer) listenForLoadEvents() {
 									}
 
 									if queueItem.Interaction != nil {
-										go discord.SendFollowup(&discord.FollowUpRequest{
+										followupReq = &discord.FollowUpRequest{
 											Token:           queueItem.Interaction.InteractionToken,
 											AppID:           queueItem.Interaction.AppID,
 											UserID:          queueItem.Interaction.UserID,
 											Content:         msg,
 											GenerateContent: false,
-										})
+										}
 									}
 								}
 
@@ -1269,14 +1309,20 @@ func (p *GuildPlayer) listenForLoadEvents() {
 						}
 
 						// Always try to play next, either the retried item or the next one if removed
-						go p.playNextForEpoch(event.PlaybackEpoch)
+						retryTask = func() { p.playNextForEpoch(event.PlaybackEpoch) }
 					case audio.PlaybackLoading:
 						log.Tracef("Loading %s", event.Event)
 					default:
 						log.Warnf("Unknown load event: %s", event.Event)
 					}
 				}()
-			case <-p.loadListenerStop:
+				if followupReq != nil {
+					p.sendLoadFollowup(followupReq)
+				}
+				if retryTask != nil {
+					p.launchLoadRetryTask(retryTask)
+				}
+			case <-stop:
 				return
 			}
 		}

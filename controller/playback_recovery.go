@@ -397,14 +397,15 @@ func (p *GuildPlayer) refreshStreamForEpoch(item *GuildQueueItem, epoch uint64) 
 		return p.getVideoStream(ctx, item.Video)
 	})
 	p.playbackEventsMu.Lock()
-	defer p.playbackEventsMu.Unlock()
 	if ctx.Err() != nil || p.playbackRecovering.Load() || p.playbackEpoch.Load() != epoch || p.getIndexForItem(item) < 0 {
+		p.playbackEventsMu.Unlock()
 		return
 	}
 	if err == nil {
 		item.Stream = stream
 	}
-	go p.playNextForEpoch(epoch)
+	p.playbackEventsMu.Unlock()
+	p.launchLoadRetryTask(func() { p.playNextForEpoch(epoch) })
 }
 
 func (p *GuildPlayer) resolveCurrentQueuedByForEpoch(item *GuildQueueItem, epoch uint64) {
