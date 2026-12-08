@@ -40,6 +40,47 @@ type InteractionOption struct {
 	Value string `json:"value"`
 }
 
+// UnmarshalJSON accepts an option value delivered as a JSON string, number, or
+// boolean. Discord sends INTEGER option values as raw JSON numbers (and
+// BOOLEAN as raw JSON booleans), which a plain string field would reject,
+// aborting the whole interaction parse. Values are normalized to their string
+// form so existing callers keep working unchanged; an absent or JSON null
+// value yields the empty string.
+func (o *InteractionOption) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name  string          `json:"name"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	// Always reset: Unmarshal may reuse a receiver, and a stale Value would
+	// otherwise leak into an option whose payload omits the field.
+	o.Name = raw.Name
+	o.Value = ""
+	if len(raw.Value) == 0 || string(raw.Value) == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.Value, &s); err == nil {
+		o.Value = s
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw.Value, &n); err == nil {
+		o.Value = n.String()
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(raw.Value, &b); err == nil {
+		o.Value = strconv.FormatBool(b)
+		return nil
+	}
+	// Unexpected JSON shape: keep the raw text rather than failing the whole parse.
+	o.Value = string(raw.Value)
+	return nil
+}
+
 // StringOrInt is a custom type that can unmarshal from either a string or number in JSON
 type StringOrInt string
 
@@ -128,6 +169,20 @@ type Manager struct {
 	// to capture enqueues for this manager without a real player. Nil uses
 	// player.Add. Only the Apple collection pipeline uses this seam.
 	enqueueTrack func(ctx context.Context, player *controller.GuildPlayer, video youtube.VideoResponse, userID, token, appID string)
+
+	// GetMemberVoiceStateFunc resolves a member's voice state. Tests override it
+	// to exercise voice preconditions without hitting the Discord API. Nil uses
+	// discord.GetMemberVoiceState.
+	GetMemberVoiceStateFunc func(userId *string, guildId *string) (*discord.VoiceState, error)
+
+	// playerLookup resolves a guild's player. Tests override it to inject a
+	// player without starting the real player's background goroutines. Nil uses
+	// Controller.GetPlayer.
+	playerLookup func(guildID string) *controller.GuildPlayer
+	// blockedVideoLookup returns a guild's blocked video IDs. Tests override it
+	// to exercise the blocked-list failure path without a raw database hook. Nil
+	// reads from the controller's database.
+	blockedVideoLookup func(guildID string) (map[string]bool, error)
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
@@ -366,6 +421,13 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	case "favorite":
 		return manager.handleFavorite(interaction)
 	case "favorites":
+		// A supplied song_number queues that favorite asynchronously; without
+		// it /favorites keeps its existing synchronous listing behavior.
+		if index, ok := favoriteQueueOption(interaction); ok {
+			finishTransaction = false // goroutine will finish
+			go manager.handleQueueFavorite(ctx, transaction, interaction, index)
+			return Response{Type: 5}
+		}
 		return manager.handleFavorites(interaction)
 	case "unfavorite":
 		return manager.handleUnfavorite(interaction)
@@ -392,6 +454,20 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 			},
 		}
 	}
+}
+
+func (manager *Manager) getMemberVoiceState(userId *string, guildId *string) (*discord.VoiceState, error) {
+	if manager.GetMemberVoiceStateFunc != nil {
+		return manager.GetMemberVoiceStateFunc(userId, guildId)
+	}
+	return discord.GetMemberVoiceState(userId, guildId)
+}
+
+func (manager *Manager) getPlayer(guildID string) *controller.GuildPlayer {
+	if manager.playerLookup != nil {
+		return manager.playerLookup(guildID)
+	}
+	return manager.Controller.GetPlayer(guildID)
 }
 
 func (manager *Manager) SendRequest(interaction *Interaction, content string, ephemeral bool) {
