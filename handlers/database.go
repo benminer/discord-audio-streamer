@@ -10,6 +10,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"beatbot/config"
+	"beatbot/database"
 	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
@@ -207,7 +208,7 @@ func (manager *Manager) handleFavorite(interaction *Interaction) Response {
 }
 
 func (manager *Manager) handleFavorites(interaction *Interaction) Response {
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
 	}
@@ -256,6 +257,15 @@ func favoriteQueueOption(interaction *Interaction) (int, bool) {
 	return 0, false
 }
 
+// lookupBlockedVideoIDs returns a guild's blocked video IDs, using the
+// blockedVideoLookup seam when set (tests) and the database otherwise.
+func (manager *Manager) lookupBlockedVideoIDs(db *database.Database, guildID string) (map[string]bool, error) {
+	if manager.blockedVideoLookup != nil {
+		return manager.blockedVideoLookup(guildID)
+	}
+	return db.GetBlockedVideoIDs(guildID)
+}
+
 // handleQueueFavorite queues a single saved favorite selected by its 1-based
 // index in the user's /favorites list. It re-resolves the current video
 // metadata instead of trusting the stored title/URL, refuses guild-blocked
@@ -271,7 +281,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		transaction.Finish()
 	}()
 
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		manager.SendError(interaction, "Database is not available.", true)
 		return
@@ -307,12 +317,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	// Fail closed: if the blocked list cannot be read we must not risk playing a
 	// blocked video, so surface the failure instead of assuming unblocked. The
 	// blockedVideoLookup seam lets tests force this failure without a raw DB hook.
-	var blocked map[string]bool
-	if manager.blockedVideoLookup != nil {
-		blocked, err = manager.blockedVideoLookup(interaction.GuildID)
-	} else {
-		blocked, err = db.GetBlockedVideoIDs(interaction.GuildID)
-	}
+	blocked, err := manager.lookupBlockedVideoIDs(db, interaction.GuildID)
 	if err != nil {
 		log.Errorf("Error checking blocked videos: %v", err)
 		sentryhelper.CaptureException(ctx, err)
@@ -352,6 +357,21 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 			manager.SendError(interaction, "Error joining voice channel: "+errStr, true)
 			return
 		}
+	}
+
+	// Revalidate at admission: a concurrent /neverplay block may have been
+	// committed during the voice check/join above, so re-check the blocklist
+	// immediately before enqueue (fail closed on a read error).
+	blocked, err = manager.lookupBlockedVideoIDs(db, interaction.GuildID)
+	if err != nil {
+		log.Errorf("Error re-checking blocked videos: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		return
+	}
+	if blocked[videoResponse.VideoID] {
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		return
 	}
 
 	// Enqueue, then acknowledge. Add returns no acceptance result, so this only
