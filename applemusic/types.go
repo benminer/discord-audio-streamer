@@ -14,6 +14,7 @@ type TrackInfo struct {
 	Title   string
 	Artists []string
 	Album   string
+	URL     string
 }
 
 // PlaylistTrackInfo represents a track within a playlist context
@@ -35,4 +36,10 @@ type PlaylistResult struct {
 	Name        string
 	Tracks      []PlaylistTrackInfo
 	TotalTracks int
+}
+
+// ArtistTopSongs is an artist's top songs plus the page artist name.
+type ArtistTopSongs struct {
+	Artist string
+	Tracks []TrackInfo
 }

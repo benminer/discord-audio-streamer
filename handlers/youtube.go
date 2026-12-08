@@ -35,6 +35,15 @@ type searchResult struct {
 	Found    bool
 }
 
+// searchYouTube performs a single YouTube search, using the injectable
+// manager.youtubeSearch seam when set (tests) and youtube.Query otherwise.
+func (manager *Manager) searchYouTube(ctx context.Context, query string) []youtube.VideoResponse {
+	if manager.youtubeSearch != nil {
+		return manager.youtubeSearch(ctx, query)
+	}
+	return youtube.Query(ctx, query)
+}
+
 func youtubePlaylistLookupFailureMessage(err error) string {
 	errMsg := err.Error()
 	switch {

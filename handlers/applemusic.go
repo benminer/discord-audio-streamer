@@ -20,12 +20,126 @@ import (
 
 // AppleMusicCollection represents an album or playlist for processing
 type AppleMusicCollection struct {
-	Type        string // "album" or "playlist"
+	Type        string // "album", "playlist" or "artist"
 	ID          string
 	Name        string
 	Artist      string // Only for albums
 	Tracks      []applemusic.PlaylistTrackInfo
 	TotalTracks int
+}
+
+// appleMusicTrackLimit caps how many tracks are queued from a single Apple
+// Music collection. It matches the album/playlist scraping convention (15).
+const appleMusicTrackLimit = 15
+
+// lookupAppleMusicArtistTopSongs resolves an artist's top songs, using the
+// injectable manager.appleMusicArtistLookup seam when set (tests) and
+// applemusic.GetArtistTopSongs otherwise.
+func (manager *Manager) lookupAppleMusicArtistTopSongs(ctx context.Context, country, artistID string) (*applemusic.ArtistTopSongs, error) {
+	if manager.appleMusicArtistLookup != nil {
+		return manager.appleMusicArtistLookup(ctx, country, artistID)
+	}
+	return applemusic.GetArtistTopSongs(ctx, country, artistID)
+}
+
+// appleMusicArtistCollectionName derives a display name for an artist's
+// top-songs collection. GetArtistTopSongs returns only track metadata, so the
+// artist name is taken from the first track's primary artist when available.
+func appleMusicArtistCollectionName(tracks []applemusic.TrackInfo) string {
+	for _, track := range tracks {
+		if len(track.Artists) > 0 && track.Artists[0] != "" {
+			return track.Artists[0]
+		}
+	}
+	return "Top Songs"
+}
+
+// handleAppleMusicArtist processes an Apple Music artist by queuing their top songs
+func (manager *Manager) handleAppleMusicArtist(ctx context.Context, interaction *Interaction, player *controller.GuildPlayer, req applemusic.AppleMusicRequest) {
+	log.Debugf("Processing Apple Music artist: country=%s, artist=%s", req.Country, req.ArtistID)
+
+	country := req.Country
+	if country == "" {
+		country = "us"
+	}
+
+	manager.SendFollowup(ctx, interaction, "", "Found an Apple Music artist, fetching top songs...", false)
+
+	sentryhelper.AddBreadcrumb(ctx, &sentry.Breadcrumb{
+		Category: "applemusic_artist",
+		Message:  "Fetching Apple Music artist: " + req.ArtistID,
+		Level:    sentry.LevelInfo,
+	})
+
+	result, err := manager.lookupAppleMusicArtistTopSongs(ctx, country, req.ArtistID)
+	if err != nil {
+		log.Errorf("Error fetching Apple Music artist: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+
+		errMsg := err.Error()
+		switch {
+		case strings.Contains(errMsg, "404"):
+			manager.SendFollowup(ctx, interaction, "", "That artist doesn't exist or has been deleted.", true)
+		case strings.Contains(errMsg, "403"):
+			manager.SendFollowup(ctx, interaction, "", "That artist is not accessible.", true)
+		case strings.Contains(errMsg, "invalid artist ID"), strings.Contains(errMsg, "invalid country code"):
+			manager.SendFollowup(ctx, interaction, "", "That Apple Music artist URL is invalid.", true)
+		case strings.Contains(errMsg, "no playable top songs"), strings.Contains(errMsg, "no top songs"):
+			manager.SendFollowup(ctx, interaction, "", "That artist has no playable top songs.", true)
+		default:
+			// Keep the raw error out of user-facing text; it is logged and
+			// captured above.
+			manager.SendFollowup(ctx, interaction, "", "Couldn't fetch that artist's top songs. Please try again shortly.", true)
+		}
+		return
+	}
+
+	if result == nil || len(result.Tracks) == 0 {
+		manager.SendFollowup(ctx, interaction, "", "No top songs found for that artist.", true)
+		return
+	}
+
+	tracks := result.Tracks
+
+	// Cap consistent with the Apple album/playlist convention.
+	if len(tracks) > appleMusicTrackLimit {
+		tracks = tracks[:appleMusicTrackLimit]
+	}
+
+	playlistTracks := make([]applemusic.PlaylistTrackInfo, len(tracks))
+	for i, track := range tracks {
+		playlistTracks[i] = applemusic.PlaylistTrackInfo{
+			TrackInfo: track,
+			Position:  i,
+		}
+	}
+
+	// Prefer the page artist name so a featured lead track cannot mislabel the
+	// collection as that featured artist.
+	artistName := result.Artist
+	if artistName == "" {
+		artistName = appleMusicArtistCollectionName(tracks)
+	}
+
+	sentryhelper.AddBreadcrumb(ctx, &sentry.Breadcrumb{
+		Category: "applemusic_artist",
+		Message:  fmt.Sprintf("Fetched %d top songs for artist '%s'", len(playlistTracks), artistName),
+		Level:    sentry.LevelInfo,
+		Data: map[string]interface{}{
+			"artist_id":   req.ArtistID,
+			"artist":      artistName,
+			"track_count": len(playlistTracks),
+		},
+	})
+
+	manager.handleAppleMusicCollection(ctx, interaction, player, AppleMusicCollection{
+		Type:        "artist",
+		ID:          req.ArtistID,
+		Name:        artistName,
+		Artist:      artistName,
+		Tracks:      playlistTracks,
+		TotalTracks: len(playlistTracks),
+	})
 }
 
 func (manager *Manager) handleAppleMusicTrack(ctx context.Context, interaction *Interaction, player *controller.GuildPlayer, req applemusic.AppleMusicRequest) {
@@ -219,6 +333,17 @@ func (manager *Manager) handleAppleMusicPlaylist(ctx context.Context, interactio
 	})
 }
 
+// addTrackToQueue adds a resolved track to the player's queue, using the
+// injectable manager.enqueueTrack seam when set (tests) and player.Add
+// otherwise. Only the Apple collection pipeline uses this seam.
+func (manager *Manager) addTrackToQueue(ctx context.Context, player *controller.GuildPlayer, video youtube.VideoResponse, userID, token, appID string) {
+	if manager.enqueueTrack != nil {
+		manager.enqueueTrack(ctx, player, video, userID, token, appID)
+		return
+	}
+	player.Add(ctx, video, userID, token, appID, nil)
+}
+
 // handleAppleMusicCollection processes tracks from an Apple Music album or playlist
 func (manager *Manager) handleAppleMusicCollection(ctx context.Context, interaction *Interaction, player *controller.GuildPlayer, collection AppleMusicCollection) {
 	category := "applemusic_" + collection.Type
@@ -261,7 +386,7 @@ func (manager *Manager) handleAppleMusicCollection(ctx context.Context, interact
 			artistsStr := strings.Join(track.Artists, ", ")
 			query := artistsStr + " - " + track.Title
 
-			videos := youtube.Query(searchCtx, query)
+			videos := manager.searchYouTube(searchCtx, query)
 
 			if len(videos) > 0 {
 				results <- searchResult{
@@ -337,7 +462,7 @@ func (manager *Manager) handleAppleMusicCollection(ctx context.Context, interact
 	manager.SendFollowup(ctx, interaction, "", summaryMsg, false)
 
 	for _, video := range foundVideos {
-		player.Add(ctx, video, interaction.Member.User.ID, interaction.Token, manager.AppID, nil)
+		manager.addTrackToQueue(ctx, player, video, interaction.Member.User.ID, interaction.Token, manager.AppID)
 	}
 
 	log.Infof("Queued %d tracks from Apple Music %s '%s' for user %s",

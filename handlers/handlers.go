@@ -15,6 +15,7 @@ import (
 	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
 
+	"beatbot/applemusic"
 	"beatbot/config"
 	"beatbot/controller"
 	"beatbot/gemini"
@@ -105,6 +106,26 @@ type Manager struct {
 
 	youtubeVideoLookup    func(context.Context, string) (youtube.VideoResponse, error)
 	youtubePlaylistLookup func(context.Context, string, int) (*youtube.PlaylistResult, error)
+
+	// appleMusicArtistLookup resolves an Apple Music artist's top songs. Tests
+	// override it to exercise the artist queue flow without hitting Apple Music.
+	appleMusicArtistLookup func(context.Context, string, string) (*applemusic.ArtistTopSongs, error)
+	// youtubeSearch performs a single YouTube search. Tests override it to
+	// exercise collection partial-failure handling without hitting YouTube.
+	youtubeSearch func(context.Context, string) []youtube.VideoResponse
+
+	// followupSender delivers a followup payload to Discord. Tests override it to
+	// capture outgoing followups for this manager without touching global HTTP.
+	// Nil uses the production webhook POST.
+	followupSender func(url string, payload []byte) error
+	// followupClient is the HTTP client used for the default followup POST.
+	// Tests set it to a client with a stub transport to exercise the default
+	// branch without mutating global HTTP state. Nil uses http.Post.
+	followupClient *http.Client
+	// enqueueTrack adds a resolved track to the player's queue. Tests override it
+	// to capture enqueues for this manager without a real player. Nil uses
+	// player.Add. Only the Apple collection pipeline uses this seam.
+	enqueueTrack func(ctx context.Context, player *controller.GuildPlayer, video youtube.VideoResponse, userID, token, appID string)
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
@@ -315,13 +336,39 @@ func (manager *Manager) SendRequest(interaction *Interaction, content string, ep
 		return
 	}
 
+	url := "https://discord.com/api/v10/webhooks/" + manager.AppID + "/" + interaction.Token
+
+	if manager.followupSender != nil {
+		if err := manager.followupSender(url, jsonPayload); err != nil {
+			log.Error("Error sending followup")
+		}
+		return
+	}
+
+	if manager.followupClient != nil {
+		req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonPayload))
+		if err != nil {
+			log.Error("Error building followup request")
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := manager.followupClient.Do(req)
+		if err != nil {
+			log.Error("Error sending followup")
+			return
+		}
+		defer resp.Body.Close()
+		return
+	}
+
 	resp, err := http.Post(
-		"https://discord.com/api/v10/webhooks/"+manager.AppID+"/"+interaction.Token,
+		url,
 		"application/json",
 		bytes.NewBuffer(jsonPayload),
 	)
 	if err != nil {
-		log.Errorf("Error sending followup: %v", err)
+		log.Error("Error sending followup")
+		return
 	}
 	defer resp.Body.Close()
 }

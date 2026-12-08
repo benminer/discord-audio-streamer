@@ -16,6 +16,19 @@ var (
 	artistRegex   = regexp.MustCompile(`/artist/[^/]+/(\d+)`)
 )
 
+// isAppleMusicURLHost reports whether host is an Apple Music host. Only the
+// exact music.apple.com / itunes.apple.com hosts and their subdomains are
+// accepted; a bare "apple.com" substring match would accept look-alikes such as
+// "evil-apple.com". A trailing dot and mixed case are normalized.
+func isAppleMusicURLHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch host {
+	case "music.apple.com", "itunes.apple.com":
+		return true
+	}
+	return strings.HasSuffix(host, ".music.apple.com") || strings.HasSuffix(host, ".itunes.apple.com")
+}
+
 // ParseAppleMusicURL parses an Apple Music URL and extracts relevant IDs
 func ParseAppleMusicURL(rawURL string) (AppleMusicRequest, error) {
 	parsedURL, err := url.Parse(rawURL)
@@ -23,9 +36,15 @@ func ParseAppleMusicURL(rawURL string) (AppleMusicRequest, error) {
 		return AppleMusicRequest{}, err
 	}
 
-	// Support both music.apple.com and itunes.apple.com
-	if !strings.Contains(parsedURL.Host, "apple.com") {
-		log.Warnf("URL does not contain apple.com: %s", rawURL)
+	// Require HTTPS on an Apple Music host. A substring match on "apple.com"
+	// would accept look-alike hosts, and a non-HTTPS URL could be redirected or
+	// downgraded to a non-Apple origin.
+	if parsedURL.Scheme != "https" {
+		log.Warnf("Apple Music URL is not https: %s", rawURL)
+		return AppleMusicRequest{}, errors.New("not an Apple Music URL")
+	}
+	if !isAppleMusicURLHost(parsedURL.Hostname()) {
+		log.Warnf("URL host is not an Apple Music host: %s", rawURL)
 		return AppleMusicRequest{}, errors.New("not an Apple Music URL")
 	}
 
