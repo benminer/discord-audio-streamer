@@ -131,16 +131,16 @@ func (f *testFixture) waitPayload(timeout time.Duration) string {
 
 func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 	tests := []struct {
-		name            string
-		index           int
-		voiceState      *discord.VoiceState
-		wantPayload     string
-		wantEnqueue     bool
-		staleLookup     bool
-		dbError         bool
-		blockDuringJoin bool
-		secondReadError bool
-		setup           func(db *database.Database)
+		name             string
+		index            int
+		voiceState       *discord.VoiceState
+		wantPayload      string
+		wantEnqueue      bool
+		staleLookup      bool
+		dbError          bool
+		blockInVoiceHook bool
+		errorAfterVoice  bool
+		setup            func(db *database.Database)
 	}{
 		{
 			name:        "Out of range index",
@@ -198,10 +198,10 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 			wantPayload: "Couldn't verify the blocked-song list right now",
 		},
 		{
-			name:            "Blocked during voice join (revalidated)",
-			index:           1,
-			voiceState:      &discord.VoiceState{ChannelID: "vc-1"},
-			blockDuringJoin: true,
+			name:             "Blocked during voice join (revalidated)",
+			index:            1,
+			voiceState:       &discord.VoiceState{ChannelID: "vc-1"},
+			blockInVoiceHook: true,
 			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
@@ -212,7 +212,7 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 			name:            "Blocked-list error on revalidation",
 			index:           1,
 			voiceState:      &discord.VoiceState{ChannelID: "vc-1"},
-			secondReadError: true,
+			errorAfterVoice: true,
 			setup: func(db *database.Database) {
 				db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
 			},
@@ -239,33 +239,31 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 					return nil, errors.New("blocked-list lookup failed")
 				}
 			}
-			if tt.blockDuringJoin {
-				// Unblocked at admission; a concurrent /neverplay commits a real
-				// block in the database before the revalidation read.
-				calls := 0
+			// The block / revalidation-error scenarios take effect in the voice
+			// hook, which runs AFTER the admission check and before the
+			// revalidation read. This pins that a revalidation really happens
+			// after the voice step: an implementation that only checked before
+			// voice would never observe the block and would wrongly enqueue.
+			afterVoice := false
+			f.manager.GetMemberVoiceStateFunc = func(*string, *string) (*discord.VoiceState, error) {
+				if tt.blockInVoiceHook {
+					if err := f.db.BlockVideo("test-guild", "v1", "Song 1", "url1"); err != nil {
+						return nil, err
+					}
+				}
+				afterVoice = true
+				return tt.voiceState, nil
+			}
+			if tt.errorAfterVoice {
+				// Admission read succeeds against the real database; only the
+				// read after the voice step fails, so the scenario fails unless a
+				// post-voice revalidation read actually runs.
 				f.manager.blockedVideoLookup = func(guildID string) (map[string]bool, error) {
-					calls++
-					if calls >= 2 {
-						if err := f.db.BlockVideo(guildID, "v1", "Song 1", "url1"); err != nil {
-							return nil, err
-						}
+					if afterVoice {
+						return nil, errors.New("blocked-list lookup failed after voice")
 					}
 					return f.db.GetBlockedVideoIDs(guildID)
 				}
-			}
-			if tt.secondReadError {
-				// Admission read succeeds (unblocked); the revalidation read fails.
-				calls := 0
-				f.manager.blockedVideoLookup = func(string) (map[string]bool, error) {
-					calls++
-					if calls >= 2 {
-						return nil, errors.New("blocked-list lookup failed on recheck")
-					}
-					return map[string]bool{}, nil
-				}
-			}
-			f.manager.GetMemberVoiceStateFunc = func(*string, *string) (*discord.VoiceState, error) {
-				return tt.voiceState, nil
 			}
 
 			interaction := &Interaction{
