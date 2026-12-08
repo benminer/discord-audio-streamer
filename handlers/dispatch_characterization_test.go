@@ -124,3 +124,75 @@ func TestHandleInteractionHelpIsDeferredType5(t *testing.T) {
 		t.Fatal("help worker did not send a followup within the deadline")
 	}
 }
+
+// TestHandleInteractionTopSongsIsDeferredWithSpotifyDisabled exercises the real
+// deferred `topsongs` route offline: the worker reads interaction.Data.Options[0]
+// then, with Spotify disabled, returns a followup without touching voice state or
+// the controller. Verifies option passthrough + the deferred ack.
+func TestHandleInteractionTopSongsIsDeferredWithSpotifyDisabled(t *testing.T) {
+	config.NewConfig()
+	config.Config.Spotify.Enabled = false
+
+	sent := make(chan string, 1)
+	manager := &Manager{
+		AppID: "app",
+		followupSender: func(url string, payload []byte) error {
+			sent <- string(payload)
+			return nil
+		},
+	}
+	interaction := &Interaction{
+		Type: 2,
+		Data: InteractionData{
+			Name:    "topsongs",
+			Options: []InteractionOption{{Name: "artist", Value: "Drake"}},
+		},
+		Token: "tok",
+	}
+
+	response := manager.HandleInteraction(interaction)
+	if response.Type != 5 {
+		t.Fatalf("topsongs response type = %d, want 5 (deferred)", response.Type)
+	}
+
+	select {
+	case payload := <-sent:
+		if !strings.Contains(payload, "Spotify integration is not enabled") {
+			t.Fatalf("topsongs followup payload = %s", payload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("topsongs worker did not send a followup within the deadline")
+	}
+}
+
+// TestHandleInteractionRecommendIsDeferredWithGeminiDisabled exercises the real
+// deferred `recommend` route offline: with Gemini disabled the worker returns a
+// followup before any database or voice work.
+func TestHandleInteractionRecommendIsDeferredWithGeminiDisabled(t *testing.T) {
+	config.NewConfig()
+	config.Config.Gemini.Enabled = false
+
+	sent := make(chan string, 1)
+	manager := &Manager{
+		AppID: "app",
+		followupSender: func(url string, payload []byte) error {
+			sent <- string(payload)
+			return nil
+		},
+	}
+	interaction := &Interaction{Type: 2, Data: InteractionData{Name: "recommend"}, Token: "tok"}
+
+	response := manager.HandleInteraction(interaction)
+	if response.Type != 5 {
+		t.Fatalf("recommend response type = %d, want 5 (deferred)", response.Type)
+	}
+
+	select {
+	case payload := <-sent:
+		if !strings.Contains(payload, "AI recommendations require Gemini") {
+			t.Fatalf("recommend followup payload = %s", payload)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("recommend worker did not send a followup within the deadline")
+	}
+}
