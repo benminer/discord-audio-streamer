@@ -333,6 +333,17 @@ func (manager *Manager) handleAppleMusicPlaylist(ctx context.Context, interactio
 	})
 }
 
+// addTrackToQueue adds a resolved track to the player's queue, using the
+// injectable manager.enqueueTrack seam when set (tests) and player.Add
+// otherwise. Only the Apple collection pipeline uses this seam.
+func (manager *Manager) addTrackToQueue(ctx context.Context, player *controller.GuildPlayer, video youtube.VideoResponse, userID, token, appID string) {
+	if manager.enqueueTrack != nil {
+		manager.enqueueTrack(ctx, player, video, userID, token, appID)
+		return
+	}
+	player.Add(ctx, video, userID, token, appID, nil)
+}
+
 // handleAppleMusicCollection processes tracks from an Apple Music album or playlist
 func (manager *Manager) handleAppleMusicCollection(ctx context.Context, interaction *Interaction, player *controller.GuildPlayer, collection AppleMusicCollection) {
 	category := "applemusic_" + collection.Type
@@ -451,7 +462,7 @@ func (manager *Manager) handleAppleMusicCollection(ctx context.Context, interact
 	manager.SendFollowup(ctx, interaction, "", summaryMsg, false)
 
 	for _, video := range foundVideos {
-		player.Add(ctx, video, interaction.Member.User.ID, interaction.Token, manager.AppID, nil)
+		manager.addTrackToQueue(ctx, player, video, interaction.Member.User.ID, interaction.Token, manager.AppID)
 	}
 
 	log.Infof("Queued %d tracks from Apple Music %s '%s' for user %s",
