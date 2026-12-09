@@ -161,11 +161,13 @@ func TestFavoritesUnexpectedVoiceErrorIsGeneric(t *testing.T) {
 	}
 }
 
-// TestFavoritesNotInVoiceReplyIsDeterministic asserts the not-in-voice reply is
-// the exact deterministic copy. The ErrUserNotInVoiceChannel branch must pass
-// empty content to SendFollowup; nonempty content routes through Gemini, which
-// would rephrase the reply.
-func TestFavoritesNotInVoiceReplyIsDeterministic(t *testing.T) {
+// TestFavoritesNotInVoiceReplyContent asserts the not-in-voice reply content is
+// exactly the deterministic copy. This is a content guard only: it does NOT
+// prove the Gemini generation path is bypassed, because the Gemini client is
+// uninitialized in tests and returns "" for both empty and nonempty content (no
+// generator seam exists to inject a fake). The code passes empty content to skip
+// generation; that distinction is not observable here.
+func TestFavoritesNotInVoiceReplyContent(t *testing.T) {
 	f := newTestFixture()
 	defer f.db.Close()
 	withFavorite(f)
