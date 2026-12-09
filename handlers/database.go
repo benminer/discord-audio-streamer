@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
@@ -16,6 +17,18 @@ import (
 	"beatbot/sentryhelper"
 	"beatbot/youtube"
 )
+
+// admissionLocks serializes blocklist writes with favorites admission per guild.
+// handleNeverPlay takes the guild's lock around its check + BlockVideo write and
+// handleQueueFavorite takes it around its recheck + enqueue, so a /neverplay
+// block cannot commit between the admission recheck and the enqueue. Keyed by
+// guild ID; the process serves one bot instance.
+var admissionLocks sync.Map // guildID -> *sync.Mutex
+
+func guildAdmissionLock(guildID string) *sync.Mutex {
+	lock, _ := admissionLocks.LoadOrStore(guildID, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
 
 func (manager *Manager) handleHistory(interaction *Interaction) Response {
 	db := manager.Controller.GetDB()
@@ -106,29 +119,41 @@ func (manager *Manager) handleLeaderboard(interaction *Interaction) Response {
 }
 
 func (manager *Manager) handleNeverPlay(interaction *Interaction) Response {
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
 	}
 
-	player := manager.Controller.GetPlayer(interaction.GuildID)
+	player := manager.getPlayer(interaction.GuildID)
 	currentItem := player.GetCurrentItem()
 	if currentItem == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Nothing is currently playing.", Flags: 64}}
 	}
 
 	video := currentItem.Video
+	videoURL := "https://www.youtube.com/watch?v=" + video.VideoID
 
-	if db.IsVideoBlocked(interaction.GuildID, video.VideoID) {
+	// Serialize the check + block write with favorites admission so a concurrent
+	// /favorites enqueue cannot interleave between its recheck and insert (see
+	// guildAdmissionLock).
+	lock := guildAdmissionLock(interaction.GuildID)
+	lock.Lock()
+	alreadyBlocked := db.IsVideoBlocked(interaction.GuildID, video.VideoID)
+	var blockErr error
+	if !alreadyBlocked {
+		blockErr = db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL)
+	}
+	lock.Unlock()
+
+	if alreadyBlocked {
 		return Response{Type: 4, Data: ResponseData{
 			Content: fmt.Sprintf("**%s** is already on the never-play list.", video.Title),
 			Flags:   64,
 		}}
 	}
 
-	videoURL := "https://www.youtube.com/watch?v=" + video.VideoID
-	if err := db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL); err != nil {
-		log.Errorf("Error blocking video: %v", err)
+	if blockErr != nil {
+		log.Errorf("Error blocking video: %v", blockErr)
 		return Response{Type: 4, Data: ResponseData{Content: "Failed to block song. Try again.", Flags: 64}}
 	}
 
@@ -359,17 +384,24 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		}
 	}
 
-	// Revalidate at admission: a concurrent /neverplay block may have been
-	// committed during the voice check/join above, so re-check the blocklist
-	// immediately before enqueue (fail closed on a read error).
+	// Revalidate and enqueue under the guild admission lock: a concurrent
+	// /neverplay block may have been committed during the voice check/join
+	// above, so re-check the blocklist immediately before enqueue (fail closed
+	// on a read error). Holding the lock across the recheck and the insert means
+	// a block write cannot commit between them; it does not by itself stop an
+	// item blocked after admission from playing later.
+	lock := guildAdmissionLock(interaction.GuildID)
+	lock.Lock()
 	blocked, err = manager.lookupBlockedVideoIDs(db, interaction.GuildID)
 	if err != nil {
+		lock.Unlock()
 		log.Errorf("Error re-checking blocked videos: %v", err)
 		sentryhelper.CaptureException(ctx, err)
 		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
 		return
 	}
 	if blocked[videoResponse.VideoID] {
+		lock.Unlock()
 		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
 		return
 	}
@@ -380,6 +412,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	// channel, which only signals stream resolution). addTrackToQueue reuses the
 	// existing enqueueTrack seam so this path is observable in tests.
 	manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
+	lock.Unlock()
 
 	// Deterministic confirmation (no AI) so the reply always names the queued song.
 	manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("🎵 Queued **%s** from your favorites.", videoResponse.Title), false)

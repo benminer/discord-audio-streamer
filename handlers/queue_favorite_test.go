@@ -347,3 +347,95 @@ func TestFavoritesRouteListingAndInvalidOption(t *testing.T) {
 		t.Fatalf("invalid option payload = %q", payload)
 	}
 }
+
+// TestFavoritesRecheckHoldsAdmissionLock asserts the blocklist recheck runs
+// while the guild admission lock is held, so a /neverplay block write cannot
+// commit between the recheck and the enqueue.
+func TestFavoritesRecheckHoldsAdmissionLock(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	f.db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+
+	calls := 0
+	recheckHeldLock := false
+	f.manager.blockedVideoLookup = func(guildID string) (map[string]bool, error) {
+		calls++
+		if calls == 2 { // the post-voice recheck
+			lock := guildAdmissionLock(guildID)
+			if lock.TryLock() {
+				lock.Unlock() // someone else held nothing: the handler did not lock
+				recheckHeldLock = false
+			} else {
+				recheckHeldLock = true
+			}
+		}
+		return f.db.GetBlockedVideoIDs(guildID)
+	}
+
+	interaction := &Interaction{
+		GuildID: "test-guild",
+		Member:  MemberData{User: UserData{ID: "test-user"}},
+		Data:    InteractionData{},
+	}
+	span := sentry.StartTransaction(context.Background(), "test")
+	f.manager.handleQueueFavorite(context.Background(), span, interaction, 1)
+
+	if calls < 2 {
+		t.Fatalf("blocklist reads = %d, want at least 2 (admission + recheck)", calls)
+	}
+	if !recheckHeldLock {
+		t.Fatal("recheck did not run while holding the guild admission lock")
+	}
+}
+
+// TestNeverPlayTakesAdmissionLock asserts handleNeverPlay serializes its block
+// write with the shared guild admission lock: it must wait while the lock is
+// held and then complete.
+func TestNeverPlayTakesAdmissionLock(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+
+	item := &controller.GuildQueueItem{Video: youtube.VideoResponse{VideoID: "v1", Title: "Song 1"}}
+	f.manager.playerLookup = func(string) *controller.GuildPlayer {
+		return &controller.GuildPlayer{
+			Player:      &audio.Player{},
+			Queue:       &controller.GuildQueue{},
+			CurrentItem: item,
+		}
+	}
+
+	lock := guildAdmissionLock("test-guild")
+	lock.Lock()
+
+	done := make(chan Response, 1)
+	go func() {
+		done <- f.manager.handleNeverPlay(&Interaction{
+			GuildID: "test-guild",
+			Member:  MemberData{User: UserData{ID: "test-user"}},
+		})
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("handleNeverPlay completed while the admission lock was held")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	lock.Unlock()
+	select {
+	case resp := <-done:
+		if !strings.Contains(resp.Data.Content, "has been blocked") {
+			t.Fatalf("handleNeverPlay response = %q", resp.Data.Content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleNeverPlay did not complete after the lock was released")
+	}
+
+	blocked, err := f.db.GetBlockedVideoIDs("test-guild")
+	if err != nil {
+		t.Fatalf("GetBlockedVideoIDs: %v", err)
+	}
+	if !blocked["v1"] {
+		t.Fatal("video was not blocked after handleNeverPlay")
+	}
+}
