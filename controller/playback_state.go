@@ -66,6 +66,8 @@ func (ps *PlaybackState) Current() *SongInfo {
 
 func (ps *PlaybackState) SetNext(info *SongInfo) {
 	ps.mu.Lock()
+	// Invalidate work started for the previous next song before publishing this one.
+	ps.gen++
 	ps.next = info
 	ps.ttsBuffer = nil
 	ps.mu.Unlock()

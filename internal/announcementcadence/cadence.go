@@ -18,7 +18,10 @@ type Counter struct {
 }
 
 // Preview returns the occasional-mode decision for an identity without
-// consuming a count. The first, fourth, seventh, ... committed transitions
+// consuming a count. Validity is relative only to the last committed identity;
+// the caller must check live ownership and generation under its own fence. A
+// preview is provisional and may change if another transition commits first.
+// The first, fourth, seventh, ... committed transitions
 // are selected. A superseded identity cannot be previewed as current.
 func (c *Counter) Preview(id Transition) (selected, valid bool) {
 	if id.Epoch == 0 || id.Sequence == 0 || id.Epoch < c.last.Epoch ||
