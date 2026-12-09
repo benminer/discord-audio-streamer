@@ -30,6 +30,17 @@ func guildAdmissionLock(guildID string) *sync.Mutex {
 	return lock.(*sync.Mutex)
 }
 
+// withGuildAdmissionLock runs fn while holding the guild's admission lock. The
+// deferred unlock releases the lock even if fn panics, so a recovered panic
+// cannot permanently lock out the guild. Callers must keep replies, network
+// work and skip logic outside fn.
+func (manager *Manager) withGuildAdmissionLock(guildID string, fn func()) {
+	lock := guildAdmissionLock(guildID)
+	lock.Lock()
+	defer lock.Unlock()
+	fn()
+}
+
 func (manager *Manager) handleHistory(interaction *Interaction) Response {
 	db := manager.Controller.GetDB()
 	if db == nil {
@@ -135,15 +146,17 @@ func (manager *Manager) handleNeverPlay(interaction *Interaction) Response {
 
 	// Serialize the check + block write with favorites admission so a concurrent
 	// /favorites enqueue cannot interleave between its recheck and insert (see
-	// guildAdmissionLock).
-	lock := guildAdmissionLock(interaction.GuildID)
-	lock.Lock()
-	alreadyBlocked := db.IsVideoBlocked(interaction.GuildID, video.VideoID)
-	var blockErr error
-	if !alreadyBlocked {
-		blockErr = db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL)
-	}
-	lock.Unlock()
+	// guildAdmissionLock). The scoped lock releases on panic; replies stay below.
+	var (
+		alreadyBlocked bool
+		blockErr       error
+	)
+	manager.withGuildAdmissionLock(interaction.GuildID, func() {
+		alreadyBlocked = db.IsVideoBlocked(interaction.GuildID, video.VideoID)
+		if !alreadyBlocked {
+			blockErr = db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL)
+		}
+	})
 
 	if alreadyBlocked {
 		return Response{Type: 4, Data: ResponseData{
@@ -389,32 +402,42 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	// above, so re-check the blocklist immediately before enqueue (fail closed
 	// on a read error). Holding the lock across the recheck and the insert means
 	// a block write cannot commit between them; it does not by itself stop an
-	// item blocked after admission from playing later.
-	lock := guildAdmissionLock(interaction.GuildID)
-	lock.Lock()
-	blocked, err = manager.lookupBlockedVideoIDs(db, interaction.GuildID)
-	if err != nil {
-		lock.Unlock()
-		log.Errorf("Error re-checking blocked videos: %v", err)
-		sentryhelper.CaptureException(ctx, err)
+	// item blocked after admission from playing later. The scoped lock releases
+	// on panic and all replies stay outside it.
+	var (
+		admissionBlocked bool
+		admissionErr     error
+	)
+	manager.withGuildAdmissionLock(interaction.GuildID, func() {
+		blocked, lookupErr := manager.lookupBlockedVideoIDs(db, interaction.GuildID)
+		if lookupErr != nil {
+			admissionErr = lookupErr
+			return
+		}
+		if blocked[videoResponse.VideoID] {
+			admissionBlocked = true
+			return
+		}
+		// Enqueue while still holding the lock (observable via enqueueTrack).
+		manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
+	})
+
+	if admissionErr != nil {
+		log.Errorf("Error re-checking blocked videos: %v", admissionErr)
+		sentryhelper.CaptureException(ctx, admissionErr)
 		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
 		return
 	}
-	if blocked[videoResponse.VideoID] {
-		lock.Unlock()
+	if admissionBlocked {
 		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
 		return
 	}
 
-	// Enqueue, then acknowledge. Add returns no acceptance result, so this only
-	// reports the enqueue attempt; a planned lifecycle readiness token will
-	// confirm acceptance separately (it is unrelated to the item's streamReady
-	// channel, which only signals stream resolution). addTrackToQueue reuses the
-	// existing enqueueTrack seam so this path is observable in tests.
-	manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
-	lock.Unlock()
-
 	// Deterministic confirmation (no AI) so the reply always names the queued song.
+	// Add returns no acceptance result, so this only reports the enqueue attempt;
+	// a planned lifecycle readiness token will confirm acceptance separately (it is
+	// unrelated to the item's streamReady channel, which only signals stream
+	// resolution). addTrackToQueue reuses the existing enqueueTrack seam.
 	manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("🎵 Queued **%s** from your favorites.", videoResponse.Title), false)
 }
 
