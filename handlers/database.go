@@ -5,16 +5,88 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
 
 	"beatbot/config"
+	"beatbot/database"
 	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
 	"beatbot/youtube"
 )
+
+// admissionLocks serializes blocklist writes with favorites admission per guild.
+// handleNeverPlay takes the guild's lock around its check + BlockVideo write and
+// handleQueueFavorite takes it around its recheck + enqueue, so a /neverplay
+// block cannot commit between the admission recheck and the enqueue. Keyed by
+// guild ID; the process serves one bot instance.
+// admissionLock serializes blocklist writes with favorites admission for one
+// guild. It reports every acquisition and release to its observer, which is set
+// once at creation from the owning Manager (nil in production) and immutable
+// afterwards, so it cannot be installed/restored against another goroutine.
+//
+// The callbacks are panic-safe: a panicking acquire observer releases the mutex
+// before the panic propagates, and the release path defers the raw unlock before
+// invoking the release observer.
+type admissionLock struct {
+	guildID  string
+	observer func(event, guildID string)
+	mu       sync.Mutex
+}
+
+func (l *admissionLock) Lock() {
+	l.mu.Lock()
+	// Until Lock returns, this call owns the unlock: a panic or runtime.Goexit
+	// in the acquire observer must not strand the mutex. The completion flag is
+	// set only on a normal return, so the deferred unlock runs on either path.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			l.mu.Unlock()
+		}
+	}()
+	if l.observer != nil {
+		l.observer("acquire", l.guildID)
+	}
+	handedOff = true
+}
+
+func (l *admissionLock) Unlock() {
+	// The raw unlock is deferred before the release observer, so a panic or
+	// runtime.Goexit in the observer still releases the mutex.
+	defer l.mu.Unlock()
+	if l.observer != nil {
+		l.observer("release", l.guildID)
+	}
+}
+
+func (manager *Manager) guildAdmissionLock(guildID string) *admissionLock {
+	manager.admissionLocksMu.Lock()
+	defer manager.admissionLocksMu.Unlock()
+	if manager.admissionLocks == nil {
+		manager.admissionLocks = make(map[string]*admissionLock)
+	}
+	lock, ok := manager.admissionLocks[guildID]
+	if !ok {
+		lock = &admissionLock{guildID: guildID, observer: manager.admissionLockObserver}
+		manager.admissionLocks[guildID] = lock
+	}
+	return lock
+}
+
+// withGuildAdmissionLock runs fn while holding the guild's admission lock. The
+// deferred unlock releases the lock even if fn panics, so a recovered panic
+// cannot permanently lock out the guild. Callers must keep replies, network
+// work and skip logic outside fn.
+func (manager *Manager) withGuildAdmissionLock(guildID string, fn func()) {
+	lock := manager.guildAdmissionLock(guildID)
+	lock.Lock()
+	defer lock.Unlock()
+	fn()
+}
 
 func (manager *Manager) handleHistory(interaction *Interaction) Response {
 	db := manager.Controller.GetDB()
@@ -105,29 +177,43 @@ func (manager *Manager) handleLeaderboard(interaction *Interaction) Response {
 }
 
 func (manager *Manager) handleNeverPlay(interaction *Interaction) Response {
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
 	}
 
-	player := manager.Controller.GetPlayer(interaction.GuildID)
+	player := manager.getPlayer(interaction.GuildID)
 	currentItem := player.GetCurrentItem()
 	if currentItem == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Nothing is currently playing.", Flags: 64}}
 	}
 
 	video := currentItem.Video
+	videoURL := "https://www.youtube.com/watch?v=" + video.VideoID
 
-	if db.IsVideoBlocked(interaction.GuildID, video.VideoID) {
+	// Serialize the check + block write with favorites admission so a concurrent
+	// /favorites enqueue cannot interleave between its recheck and insert (see
+	// guildAdmissionLock). The scoped lock releases on panic; replies stay below.
+	var (
+		alreadyBlocked bool
+		blockErr       error
+	)
+	manager.withGuildAdmissionLock(interaction.GuildID, func() {
+		alreadyBlocked = db.IsVideoBlocked(interaction.GuildID, video.VideoID)
+		if !alreadyBlocked {
+			blockErr = manager.writeBlock(db, interaction.GuildID, video.VideoID, video.Title, videoURL)
+		}
+	})
+
+	if alreadyBlocked {
 		return Response{Type: 4, Data: ResponseData{
 			Content: fmt.Sprintf("**%s** is already on the never-play list.", video.Title),
 			Flags:   64,
 		}}
 	}
 
-	videoURL := "https://www.youtube.com/watch?v=" + video.VideoID
-	if err := db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL); err != nil {
-		log.Errorf("Error blocking video: %v", err)
+	if blockErr != nil {
+		log.Errorf("Error blocking video: %v", blockErr)
 		return Response{Type: 4, Data: ResponseData{Content: "Failed to block song. Try again.", Flags: 64}}
 	}
 
@@ -207,7 +293,7 @@ func (manager *Manager) handleFavorite(interaction *Interaction) Response {
 }
 
 func (manager *Manager) handleFavorites(interaction *Interaction) Response {
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
 	}
@@ -233,6 +319,183 @@ func (manager *Manager) handleFavorites(interaction *Interaction) Response {
 	}
 
 	return Response{Type: 4, Data: ResponseData{Content: sb.String()}}
+}
+
+// favoriteIndexLimit caps how many favorites a song_number can address. It
+// matches the 25-item limit already used by /favorites and /unfavorite.
+const favoriteIndexLimit = 25
+
+// favoriteQueueOption extracts the optional 1-based favorite index from the
+// /favorites song_number option. The boolean reports whether the option was
+// supplied at all; an unparseable value is returned as index 0 so the caller
+// can surface the same out-of-range error as /unfavorite.
+func favoriteQueueOption(interaction *Interaction) (int, bool) {
+	for _, opt := range interaction.Data.Options {
+		if opt.Name == "song_number" {
+			n, err := strconv.Atoi(opt.Value)
+			if err != nil {
+				return 0, true
+			}
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// lookupBlockedVideoIDs returns a guild's blocked video IDs, using the
+// blockedVideoLookup seam when set (tests) and the database otherwise.
+func (manager *Manager) lookupBlockedVideoIDs(db *database.Database, guildID string) (map[string]bool, error) {
+	if manager.blockedVideoLookup != nil {
+		return manager.blockedVideoLookup(guildID)
+	}
+	return db.GetBlockedVideoIDs(guildID)
+}
+
+// writeBlock writes a never-play block, using the blockVideoWrite seam when set
+// (tests) and the database otherwise. The seam lets tests assert admission lock
+// ownership at the actual write.
+func (manager *Manager) writeBlock(db *database.Database, guildID, videoID, title, url string) error {
+	if manager.blockVideoWrite != nil {
+		return manager.blockVideoWrite(guildID, videoID, title, url)
+	}
+	return db.BlockVideo(guildID, videoID, title, url)
+}
+
+// handleQueueFavorite queues a single saved favorite selected by its 1-based
+// index in the user's /favorites list. It re-resolves the current video
+// metadata instead of trusting the stored title/URL, refuses guild-blocked
+// videos, and honors the same voice-channel preconditions as the normal
+// /queue flow. It runs asynchronously (deferred interaction) so the YouTube
+// lookup and voice join never blow Discord's 3s response limit.
+func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *sentry.Span, interaction *Interaction, index int) {
+	defer func() {
+		if err := recover(); err != nil {
+			sentryhelper.CaptureException(ctx, fmt.Errorf("panic in handleQueueFavorite: %v", err))
+			transaction.Status = sentry.SpanStatusInternalError
+		}
+		transaction.Finish()
+	}()
+
+	db := manager.getDB()
+	if db == nil {
+		manager.SendError(interaction, "Database is not available.", true)
+		return
+	}
+
+	userID := interaction.Member.User.ID
+	records, err := db.GetFavorites(userID, interaction.GuildID, favoriteIndexLimit)
+	if err != nil {
+		log.Errorf("Error fetching favorites for queue: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Failed to fetch favorites.", true)
+		return
+	}
+
+	if index < 1 || index > len(records) {
+		// Same wording as /unfavorite's out-of-range path.
+		manager.SendError(interaction, "That number isn't in your favorites list.", true)
+		return
+	}
+
+	videoID := records[index-1].VideoID
+	if videoID == "" {
+		manager.SendError(interaction, "That favorite has no video reference. Try saving it again while it plays.", true)
+		return
+	}
+
+	// Refresh metadata: the stored title/URL may be stale or the video removed.
+	videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID)
+	if !ok {
+		return
+	}
+
+	// Fail closed: if the blocked list cannot be read we must not risk playing a
+	// blocked video, so surface the failure instead of assuming unblocked. The
+	// blockedVideoLookup seam lets tests force this failure without a raw DB hook.
+	blocked, err := manager.lookupBlockedVideoIDs(db, interaction.GuildID)
+	if err != nil {
+		log.Errorf("Error checking blocked videos: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		return
+	}
+	if blocked[videoResponse.VideoID] {
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		return
+	}
+
+	// Same voice-channel preconditions as the normal /queue flow.
+	voiceState, err := manager.getMemberVoiceState(&interaction.Member.User.ID, &interaction.GuildID)
+	if err != nil {
+		log.Errorf("Error getting voice state: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		manager.SendError(interaction, "Error getting voice state: "+err.Error(), true)
+		return
+	}
+
+	if voiceState == nil {
+		manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", true)
+		return
+	}
+
+	player := manager.getPlayer(interaction.GuildID)
+
+	if player.ShouldJoinVoice(voiceState.ChannelID) {
+		err := player.JoinVoiceChannel(interaction.Member.User.ID)
+		if err != nil {
+			errStr := err.Error()
+			if errStr == "voice state not found" {
+				manager.SendFollowup(ctx, interaction, "", "You gotta join a voice channel first!", true)
+				return
+			}
+			sentryhelper.CaptureException(ctx, err)
+			manager.SendError(interaction, "Error joining voice channel: "+errStr, true)
+			return
+		}
+	}
+
+	// Revalidate and enqueue under the guild admission lock: a concurrent
+	// /neverplay block may have been committed during the voice check/join
+	// above, so re-check the blocklist immediately before enqueue (fail closed
+	// on a read error). Holding the lock across the recheck and the insert means
+	// a block write cannot commit between them; it does not by itself stop an
+	// item blocked after admission from playing later. The scoped lock releases
+	// on panic and all replies stay outside it.
+	var (
+		admissionBlocked bool
+		admissionErr     error
+	)
+	manager.withGuildAdmissionLock(interaction.GuildID, func() {
+		blocked, lookupErr := manager.lookupBlockedVideoIDs(db, interaction.GuildID)
+		if lookupErr != nil {
+			admissionErr = lookupErr
+			return
+		}
+		if blocked[videoResponse.VideoID] {
+			admissionBlocked = true
+			return
+		}
+		// Enqueue while still holding the lock (observable via enqueueTrack).
+		manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
+	})
+
+	if admissionErr != nil {
+		log.Errorf("Error re-checking blocked videos: %v", admissionErr)
+		sentryhelper.CaptureException(ctx, admissionErr)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		return
+	}
+	if admissionBlocked {
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		return
+	}
+
+	// Deterministic confirmation (no AI) so the reply always names the queued song.
+	// Add returns no acceptance result, so this only reports the enqueue attempt;
+	// a planned lifecycle readiness token will confirm acceptance separately (it is
+	// unrelated to the item's streamReady channel, which only signals stream
+	// resolution). addTrackToQueue reuses the existing enqueueTrack seam.
+	manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("🎵 Queued **%s** from your favorites.", videoResponse.Title), false)
 }
 
 func (manager *Manager) handleUnfavorite(interaction *Interaction) Response {
