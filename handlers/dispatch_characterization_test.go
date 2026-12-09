@@ -115,6 +115,30 @@ func TestHandleInteractionType3GuildMismatch(t *testing.T) {
 	}
 }
 
+// TestHandleInteractionType3UnknownAction covers the default branch of
+// handleMessageComponent: a well-formed custom_id with a matching guild but an
+// unrecognized action is rejected before any controller access.
+func TestHandleInteractionType3UnknownAction(t *testing.T) {
+	manager := &Manager{}
+	interaction := &Interaction{
+		Type:    3,
+		GuildID: "guild-a",
+		Data:    InteractionData{CustomID: "np:bogus:guild-a"},
+	}
+
+	response := manager.HandleInteraction(interaction)
+
+	if response.Type != 4 {
+		t.Fatalf("type-3 unknown-action response type = %d, want 4", response.Type)
+	}
+	if response.Data.Flags != 64 {
+		t.Fatalf("type-3 unknown-action flags = %d, want 64 (ephemeral)", response.Data.Flags)
+	}
+	if response.Data.Content != "Unknown button action" {
+		t.Fatalf("type-3 unknown-action content = %q", response.Data.Content)
+	}
+}
+
 // TestHandleInteractionHelpIsDeferredType5 exercises the real deferred `help`
 // route offline. Gemini is disabled by config.NewConfig(), so onHelp falls back
 // to the static help text, and the outgoing followup is captured by the
