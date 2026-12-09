@@ -23,11 +23,40 @@ import (
 // handleQueueFavorite takes it around its recheck + enqueue, so a /neverplay
 // block cannot commit between the admission recheck and the enqueue. Keyed by
 // guild ID; the process serves one bot instance.
-var admissionLocks sync.Map // guildID -> *sync.Mutex
+var admissionLocks sync.Map // guildID -> *admissionLock
 
-func guildAdmissionLock(guildID string) *sync.Mutex {
-	lock, _ := admissionLocks.LoadOrStore(guildID, &sync.Mutex{})
-	return lock.(*sync.Mutex)
+// admissionLockObserver, when set (tests), observes every admission lock
+// acquisition and release as ("acquire"|"release", guildID). It is nil in
+// production and never changes behavior. It exists so tests can assert a single
+// continuous lock lifetime instead of sampling lock state at a few instants.
+var admissionLockObserver func(event, guildID string)
+
+// admissionLock is a mutex that reports its lock lifetime to
+// admissionLockObserver.
+type admissionLock struct {
+	guildID string
+	mu      sync.Mutex
+}
+
+func (l *admissionLock) Lock() {
+	l.mu.Lock()
+	if admissionLockObserver != nil {
+		admissionLockObserver("acquire", l.guildID)
+	}
+}
+
+func (l *admissionLock) Unlock() {
+	if admissionLockObserver != nil {
+		admissionLockObserver("release", l.guildID)
+	}
+	l.mu.Unlock()
+}
+
+func (l *admissionLock) TryLock() bool { return l.mu.TryLock() }
+
+func guildAdmissionLock(guildID string) *admissionLock {
+	lock, _ := admissionLocks.LoadOrStore(guildID, &admissionLock{guildID: guildID})
+	return lock.(*admissionLock)
 }
 
 // withGuildAdmissionLock runs fn while holding the guild's admission lock. The
@@ -154,7 +183,7 @@ func (manager *Manager) handleNeverPlay(interaction *Interaction) Response {
 	manager.withGuildAdmissionLock(interaction.GuildID, func() {
 		alreadyBlocked = db.IsVideoBlocked(interaction.GuildID, video.VideoID)
 		if !alreadyBlocked {
-			blockErr = db.BlockVideo(interaction.GuildID, video.VideoID, video.Title, videoURL)
+			blockErr = manager.writeBlock(db, interaction.GuildID, video.VideoID, video.Title, videoURL)
 		}
 	})
 
@@ -302,6 +331,16 @@ func (manager *Manager) lookupBlockedVideoIDs(db *database.Database, guildID str
 		return manager.blockedVideoLookup(guildID)
 	}
 	return db.GetBlockedVideoIDs(guildID)
+}
+
+// writeBlock writes a never-play block, using the blockVideoWrite seam when set
+// (tests) and the database otherwise. The seam lets tests assert admission lock
+// ownership at the actual write.
+func (manager *Manager) writeBlock(db *database.Database, guildID, videoID, title, url string) error {
+	if manager.blockVideoWrite != nil {
+		return manager.blockVideoWrite(guildID, videoID, title, url)
+	}
+	return db.BlockVideo(guildID, videoID, title, url)
 }
 
 // handleQueueFavorite queues a single saved favorite selected by its 1-based
