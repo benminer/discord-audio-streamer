@@ -363,9 +363,9 @@ func (manager *Manager) writeBlock(db *database.Database, guildID, videoID, titl
 	return db.BlockVideo(guildID, videoID, title, url)
 }
 
-// resolveQueueAdmission resolves the requester's voice readiness via the lifecycle API,
-// using the prepareQueueAdmission seam when set (tests) and player.PrepareQueueAdmission
-// otherwise. PROVISIONAL: tracks the unapproved lifecycle acceptance API.
+// resolveQueueAdmission resolves the requester's queue admission, using the
+// prepareQueueAdmission seam when set (tests) and player.PrepareQueueAdmission
+// otherwise.
 func (manager *Manager) resolveQueueAdmission(player *controller.GuildPlayer, userID string) (controller.QueueAdmissionToken, error) {
 	if manager.prepareQueueAdmission != nil {
 		return manager.prepareQueueAdmission(player, userID)
@@ -375,7 +375,7 @@ func (manager *Manager) resolveQueueAdmission(player *controller.GuildPlayer, us
 
 // enqueueWithAdmission inserts a token-bound item and reports its acceptance,
 // using the addWithAdmission seam when set (tests) and player.AddWithAdmission
-// otherwise. PROVISIONAL, as above.
+// otherwise.
 func (manager *Manager) enqueueWithAdmission(ctx context.Context, player *controller.GuildPlayer, token controller.QueueAdmissionToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult {
 	if manager.addWithAdmission != nil {
 		return manager.addWithAdmission(ctx, player, token, video, userID, interactionToken, appID, fallbacks)
@@ -455,10 +455,9 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		return
 	}
 
-	// Voice readiness comes from the lifecycle API: PrepareQueueAdmission fetches the
-	// user's current voice state and performs the join/move decision, so the
-	// handler does not duplicate GetMemberVoiceState/ShouldJoinVoice. PROVISIONAL:
-	// this tracks the unapproved lifecycle acceptance API.
+	// Queue admission comes from the lifecycle API: PrepareQueueAdmission fetches
+	// the user's current voice state and performs the join/move decision, so the
+	// handler does not duplicate GetMemberVoiceState/ShouldJoinVoice.
 	player := manager.getPlayer(interaction.GuildID)
 	if player == nil {
 		// GetPlayer returns nil when the audio player fails to initialize (e.g.

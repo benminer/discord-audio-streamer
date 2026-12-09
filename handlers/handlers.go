@@ -202,14 +202,13 @@ type Manager struct {
 	// admissionLocks holds this Manager's per-guild admission locks.
 	admissionLocks map[string]*admissionLock
 
-	// prepareQueueAdmission resolves the requester's voice readiness for the player.
-	// Tests override it to exercise voice errors without a live connection; nil
-	// calls player.PrepareQueueAdmission(userID). PROVISIONAL: this seam tracks the
-	// unapproved lifecycle acceptance API.
+	// prepareQueueAdmission resolves the requester's queue admission for the
+	// player. Tests override it to exercise admission errors without a live
+	// connection; nil calls player.PrepareQueueAdmission(userID).
 	prepareQueueAdmission func(player *controller.GuildPlayer, userID string) (controller.QueueAdmissionToken, error)
 	// addWithAdmission inserts a token-bound item and reports acceptance. Tests
 	// override it to exercise accepted/rejected admissions offline; nil calls
-	// player.AddWithAdmission. PROVISIONAL, as above.
+	// player.AddWithAdmission.
 	addWithAdmission func(ctx context.Context, player *controller.GuildPlayer, token controller.QueueAdmissionToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult
 }
 
