@@ -197,6 +197,8 @@ type GuildPlayer struct {
 	voiceRecoveryJoin         func(channelID string) (*discordgo.VoiceConnection, error)
 	voiceRecoveryDisconnect   func(*discordgo.VoiceConnection) error
 	voiceRecoveryMessage      func(string)
+	idleCheckInterval         time.Duration // zero uses the production one-minute interval
+	afterIdleEmptyCheck       func()        // test barrier after the locked idle recheck, while voiceOperation is owned
 	streamResolver            func(context.Context, youtube.VideoResponse) (*youtube.YoutubeStream, error)
 	Loader                    *audio.Loader
 	Player                    *audio.Player
@@ -1985,7 +1987,11 @@ func (p *GuildPlayer) startIdleChecker() {
 		return
 	}
 	go func() {
-		ticker := time.NewTicker(1 * time.Minute)
+		interval := p.idleCheckInterval
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		idleTimeout := time.Duration(config.Config.Options.IdleTimeoutMinutes) * time.Minute
@@ -2028,6 +2034,9 @@ func (p *GuildPlayer) startIdleChecker() {
 					if !stillIdle || (p.Player != nil && p.Player.IsPlaying()) {
 						p.releaseVoiceOperation(operation)
 						continue
+					}
+					if p.afterIdleEmptyCheck != nil {
+						p.afterIdleEmptyCheck()
 					}
 					if p.Player != nil {
 						p.Player.Stop()
