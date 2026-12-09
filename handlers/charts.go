@@ -34,14 +34,9 @@ func (manager *Manager) handleCharts(ctx context.Context, transaction *sentry.Sp
 	// "play" is declared as a STRING option (not BOOLEAN) because InteractionOption.Value
 	// is typed as a plain Go string - Discord sends BOOLEAN option values as a raw JSON
 	// bool, which fails to unmarshal into that field. The "volume" command follows the
-	// same convention for numeric input.
-	var playMode bool
-	for _, opt := range interaction.Data.Options {
-		if opt.Name == "play" {
-			playMode = strings.EqualFold(opt.Value, "true")
-			break
-		}
-	}
+	// same convention for numeric input. chartsPlayRequested is the shared predicate
+	// used both here and by the dispatch persistence gate.
+	playMode := chartsPlayRequested(interaction)
 
 	chartCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

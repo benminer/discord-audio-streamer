@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
@@ -18,6 +19,7 @@ import (
 	"beatbot/applemusic"
 	"beatbot/config"
 	"beatbot/controller"
+	"beatbot/discord"
 	"beatbot/gemini"
 	"beatbot/sentryhelper"
 	"beatbot/youtube"
@@ -172,15 +174,58 @@ func (manager *Manager) ParseInteraction(body []byte) (*Interaction, error) {
 	return &interaction, nil
 }
 
-// interactionNeedsPersistence reports whether an interaction requires the
-// database or the guild player. Only ping and help run without persistence;
-// every other route reads the database, initializes the player, or both.
+// knownPersistentCommands are the recognized commands that read the database or
+// initialize the guild player. Unknown command names are deliberately excluded so
+// they reach the default "don't know how to handle" response instead of a
+// database error.
+var knownPersistentCommands = map[string]bool{
+	"queue": true, "play": true, "view": true, "remove": true, "clear": true,
+	"skip": true, "pause": true, "stop": true, "volume": true, "resume": true,
+	"reset": true, "shuffle": true, "radio": true, "loop": true, "history": true,
+	"leaderboard": true, "topsongs": true, "lyrics": true, "recommend": true,
+	"request": true, "neverplay": true, "favorite": true, "favorites": true,
+	"unfavorite": true, "announce": true, "voice-demo": true, "voices": true,
+}
+
+// chartsPlayRequested reports whether /charts was invoked in play mode. It is the
+// single predicate for the "play" option, shared with handleCharts.
+func chartsPlayRequested(interaction *Interaction) bool {
+	for _, opt := range interaction.Data.Options {
+		if opt.Name == "play" {
+			return strings.EqualFold(opt.Value, "true")
+		}
+	}
+	return false
+}
+
+// interactionNeedsPersistence reports whether the interaction would read the
+// database or initialize the guild player. It must not gate interactions whose
+// validation runs first (unknown commands; malformed, mismatched or unknown
+// components) nor routes that only touch the player conditionally (/charts
+// display mode).
 func interactionNeedsPersistence(interaction *Interaction) bool {
+	if interaction.Type == 3 {
+		// Validate first: invalid, mismatched and unknown buttons must reach
+		// handleMessageComponent's own responses. Only recognized playback
+		// buttons initialize the player.
+		action, guildID, ok := discord.ParseButtonCustomID(interaction.Data.CustomID)
+		if !ok || guildID != interaction.GuildID {
+			return false
+		}
+		switch action {
+		case "playpause", "skip", "stop":
+			return true
+		default:
+			return false
+		}
+	}
 	switch interaction.Data.Name {
 	case "ping", "help":
 		return false
+	case "charts":
+		return chartsPlayRequested(interaction)
 	default:
-		return true
+		return knownPersistentCommands[interaction.Data.Name]
 	}
 }
 
