@@ -49,7 +49,28 @@ func TestFavoritesRouteWaitsForAdmissionAndReportsRejection(t *testing.T) {
 				Member:    MemberData{User: UserData{ID: "test-user", Username: "tester"}},
 				Data:      InteractionData{Name: "favorites", Options: []InteractionOption{{Name: "song_number", Value: "1"}}},
 			}
-			response := f.manager.HandleInteraction(interaction)
+			responseCh := make(chan Response, 1)
+			dispatchDone := make(chan struct{})
+			go func() {
+				responseCh <- f.manager.HandleInteraction(interaction)
+				close(dispatchDone)
+			}()
+			defer func() {
+				// If any assertion fails before normal release, free the blocked
+				// admission worker before waiting for the route goroutine.
+				release()
+				select {
+				case <-dispatchDone:
+				case <-time.After(2 * time.Second):
+					t.Error("HandleInteraction dispatch goroutine did not exit after admission release")
+				}
+			}()
+			var response Response
+			select {
+			case response = <-responseCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("HandleInteraction did not return the deferred Type 5 response")
+			}
 			if response.Type != 5 || response.Data.Flags != 0 {
 				t.Fatalf("deferred response = %+v, want public Type 5 with no flags", response)
 			}
