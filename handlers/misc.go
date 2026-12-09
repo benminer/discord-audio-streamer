@@ -20,12 +20,7 @@ import (
 )
 
 func (manager *Manager) handlePing() Response {
-	return Response{
-		Type: 4,
-		Data: ResponseData{
-			Content: "Pong! 🏓",
-		},
-	}
+	return syncReply("Pong! 🏓")
 }
 
 func (manager *Manager) onHelp(ctx context.Context, transaction *sentry.Span, interaction *Interaction) {
