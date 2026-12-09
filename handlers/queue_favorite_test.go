@@ -348,32 +348,44 @@ func TestFavoritesRouteListingAndInvalidOption(t *testing.T) {
 	}
 }
 
-// TestFavoritesRecheckHoldsAdmissionLock asserts the blocklist recheck runs
-// while the guild admission lock is held, so a /neverplay block write cannot
-// commit between the recheck and the enqueue.
-func TestFavoritesRecheckHoldsAdmissionLock(t *testing.T) {
+// admissionLockHeld reports whether the caller currently holds the guild's
+// admission lock, by attempting a non-blocking acquisition.
+func admissionLockHeld(guildID string) bool {
+	lock := guildAdmissionLock(guildID)
+	if lock.TryLock() {
+		lock.Unlock()
+		return false
+	}
+	return true
+}
+
+// TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue asserts the blocklist
+// recheck AND the enqueue both run while the guild admission lock is held, so a
+// /neverplay block write cannot commit between them and no early unlock occurs
+// before insertion.
+func TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue(t *testing.T) {
+	const guildID = "lock-scope-guild"
 	f := newTestFixture()
 	defer f.db.Close()
-	f.db.AddFavorite("test-user", "test-guild", "v1", "Song 1", "url1")
+	f.db.AddFavorite("test-user", guildID, "v1", "Song 1", "url1")
 
 	calls := 0
 	recheckHeldLock := false
-	f.manager.blockedVideoLookup = func(guildID string) (map[string]bool, error) {
+	f.manager.blockedVideoLookup = func(g string) (map[string]bool, error) {
 		calls++
 		if calls == 2 { // the post-voice recheck
-			lock := guildAdmissionLock(guildID)
-			if lock.TryLock() {
-				lock.Unlock() // someone else held nothing: the handler did not lock
-				recheckHeldLock = false
-			} else {
-				recheckHeldLock = true
-			}
+			recheckHeldLock = admissionLockHeld(g)
 		}
-		return f.db.GetBlockedVideoIDs(guildID)
+		return f.db.GetBlockedVideoIDs(g)
+	}
+	enqueueHeldLock := false
+	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
+		enqueueHeldLock = admissionLockHeld(guildID)
+		f.record("enqueue")
 	}
 
 	interaction := &Interaction{
-		GuildID: "test-guild",
+		GuildID: guildID,
 		Member:  MemberData{User: UserData{ID: "test-user"}},
 		Data:    InteractionData{},
 	}
@@ -385,6 +397,40 @@ func TestFavoritesRecheckHoldsAdmissionLock(t *testing.T) {
 	}
 	if !recheckHeldLock {
 		t.Fatal("recheck did not run while holding the guild admission lock")
+	}
+	if !enqueueHeldLock {
+		t.Fatal("enqueue ran after the admission lock was released (early unlock)")
+	}
+}
+
+// TestGuildAdmissionLockReleasedAfterPanic asserts a recovered panic inside the
+// protected recheck/enqueue section does not leak the guild admission lock.
+func TestGuildAdmissionLockReleasedAfterPanic(t *testing.T) {
+	const guildID = "panic-recovery-guild"
+	f := newTestFixture()
+	defer f.db.Close()
+	f.db.AddFavorite("test-user", guildID, "v1", "Song 1", "url1")
+
+	calls := 0
+	f.manager.blockedVideoLookup = func(g string) (map[string]bool, error) {
+		calls++
+		if calls == 2 { // panic inside the locked recheck
+			panic("injected recheck panic")
+		}
+		return f.db.GetBlockedVideoIDs(g)
+	}
+
+	interaction := &Interaction{
+		GuildID: guildID,
+		Member:  MemberData{User: UserData{ID: "test-user"}},
+		Data:    InteractionData{},
+	}
+	span := sentry.StartTransaction(context.Background(), "test")
+	// handleQueueFavorite recovers the panic internally.
+	f.manager.handleQueueFavorite(context.Background(), span, interaction, 1)
+
+	if admissionLockHeld(guildID) {
+		t.Fatal("admission lock leaked after a recovered panic")
 	}
 }
 
@@ -404,16 +450,27 @@ func TestNeverPlayTakesAdmissionLock(t *testing.T) {
 		}
 	}
 
-	lock := guildAdmissionLock("test-guild")
+	const guildID = "neverplay-lock-guild"
+	lock := guildAdmissionLock(guildID)
 	lock.Lock()
+	// Unconditional cleanup: never leave the guild lock held if the test aborts.
+	released := false
+	defer func() {
+		if !released {
+			lock.Unlock()
+		}
+	}()
 
+	started := make(chan struct{})
 	done := make(chan Response, 1)
 	go func() {
+		close(started)
 		done <- f.manager.handleNeverPlay(&Interaction{
-			GuildID: "test-guild",
+			GuildID: guildID,
 			Member:  MemberData{User: UserData{ID: "test-user"}},
 		})
 	}()
+	<-started // barrier: the goroutine has begun and will block on the lock
 
 	select {
 	case <-done:
@@ -422,6 +479,7 @@ func TestNeverPlayTakesAdmissionLock(t *testing.T) {
 	}
 
 	lock.Unlock()
+	released = true
 	select {
 	case resp := <-done:
 		if !strings.Contains(resp.Data.Content, "has been blocked") {
@@ -431,7 +489,7 @@ func TestNeverPlayTakesAdmissionLock(t *testing.T) {
 		t.Fatal("handleNeverPlay did not complete after the lock was released")
 	}
 
-	blocked, err := f.db.GetBlockedVideoIDs("test-guild")
+	blocked, err := f.db.GetBlockedVideoIDs(guildID)
 	if err != nil {
 		t.Fatalf("GetBlockedVideoIDs: %v", err)
 	}
