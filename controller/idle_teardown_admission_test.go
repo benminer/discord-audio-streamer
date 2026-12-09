@@ -8,14 +8,14 @@ import (
 )
 
 func TestTokenAdmissionBeforeIdleCheckMakesIdleCheckerAbort(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
-	if result := addWithReadinessForTest(p, token, "user", "queued-before-idle"); !result.Accepted {
-		t.Fatalf("AddWithReadiness result = %+v, want accepted", result)
+	if result := addWithAdmissionForTest(p, token, "user", "queued-before-idle"); !result.Accepted {
+		t.Fatalf("AddWithAdmission result = %+v, want accepted", result)
 	}
 
 	// Hold the same mutex used by the idle recheck. The checker acquires its
@@ -58,11 +58,11 @@ func TestTokenAdmissionBeforeIdleCheckMakesIdleCheckerAbort(t *testing.T) {
 }
 
 func TestIdleCheckLeaseRejectsTokenAdmissionUntilTeardownCompletes(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 
 	checkedEmpty := make(chan struct{})
@@ -92,9 +92,9 @@ func TestIdleCheckLeaseRejectsTokenAdmissionUntilTeardownCompletes(t *testing.T)
 
 	// This exercises token-bound admission while idle owns voiceOperation.
 	// Legacy Add has no readiness token and remains outside this assertion.
-	result := addWithReadinessForTest(p, token, "user", "song-during-idle-teardown")
-	if result.Accepted || result.Rejection != EnqueueRejectedStaleReadiness {
-		t.Fatalf("AddWithReadiness during idle teardown = %+v, want stale-readiness rejection", result)
+	result := addWithAdmissionForTest(p, token, "user", "song-during-idle-teardown")
+	if result.Accepted || result.Rejection != EnqueueRejectedStaleAdmission {
+		t.Fatalf("AddWithAdmission during idle teardown = %+v, want stale-admission rejection", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 0 {
 		t.Fatalf("rejected admission changed queue before teardown release: %+v", got)

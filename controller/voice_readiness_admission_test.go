@@ -5,16 +5,23 @@ import (
 	"testing"
 	"time"
 
+	"beatbot/audio"
 	"beatbot/discord"
 	"beatbot/youtube"
 	"github.com/bwmarrin/discordgo"
 )
 
-func newVoiceReadinessTestPlayer(channelID string) *GuildPlayer {
+func newQueueAdmissionTestPlayer(t *testing.T, channelID string) *GuildPlayer {
+	t.Helper()
+	audioPlayer, err := audio.NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
 	channel := channelID
 	playerCtx, playerCancel := context.WithCancel(context.Background())
 	p := &GuildPlayer{
 		GuildID:           "voice-readiness-test-guild",
+		Player:            audioPlayer,
 		VoiceChannelID:    &channel,
 		VoiceConnection:   &discordgo.VoiceConnection{Ready: true, ChannelID: channelID},
 		Queue:             &GuildQueue{notifications: make(chan QueueEvent, 16)},
@@ -35,7 +42,7 @@ func newVoiceReadinessTestPlayer(channelID string) *GuildPlayer {
 	return p
 }
 
-func cleanupVoiceReadinessTestPlayer(t *testing.T, p *GuildPlayer) {
+func cleanupQueueAdmissionTestPlayer(t *testing.T, p *GuildPlayer) {
 	t.Helper()
 	t.Cleanup(func() {
 		if p.playerCancel != nil {
@@ -57,31 +64,31 @@ func cleanupVoiceReadinessTestPlayer(t *testing.T, p *GuildPlayer) {
 	})
 }
 
-func addWithReadinessForTest(p *GuildPlayer, token VoiceReadinessToken, userID, videoID string) EnqueueResult {
-	return p.AddWithReadiness(context.Background(), token, youtube.VideoResponse{VideoID: videoID, Title: videoID}, userID, "interaction-token", "app", nil)
+func addWithAdmissionForTest(p *GuildPlayer, token QueueAdmissionToken, userID, videoID string) EnqueueResult {
+	return p.AddWithAdmission(context.Background(), token, youtube.VideoResponse{VideoID: videoID, Title: videoID}, userID, "interaction-token", "app", nil)
 }
 
-func TestAddWithReadinessAcceptsVerifiedReadyConnection(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	token, err := p.EnsureVoiceReady("user")
+func TestAddWithAdmissionAcceptsVerifiedReadyConnection(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 
-	result := addWithReadinessForTest(p, token, "user", "song-a")
+	result := addWithAdmissionForTest(p, token, "user", "song-a")
 	if !result.Accepted || result.Rejection != "" {
-		t.Fatalf("AddWithReadiness result = %+v, want accepted", result)
+		t.Fatalf("AddWithAdmission result = %+v, want accepted", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 1 || got[0].Video.VideoID != "song-a" {
 		t.Fatalf("queue after accepted admission = %+v, want song-a", got)
 	}
 }
 
-func TestAddWithReadinessRejectsTokenAfterConnectionReplacement(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	token, err := p.EnsureVoiceReady("user")
+func TestAddWithAdmissionRejectsTokenAfterConnectionReplacement(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 
 	// Simulate the same-channel connection being replaced after readiness was
@@ -92,39 +99,66 @@ func TestAddWithReadinessRejectsTokenAfterConnectionReplacement(t *testing.T) {
 	p.VoiceConnection = replacement
 	p.VoiceChannelMutex.Unlock()
 
-	result := addWithReadinessForTest(p, token, "user", "song-stale")
-	if result.Accepted || result.Rejection != EnqueueRejectedStaleReadiness {
-		t.Fatalf("AddWithReadiness result = %+v, want stale-readiness rejection", result)
+	result := addWithAdmissionForTest(p, token, "user", "song-stale")
+	if result.Accepted || result.Rejection != EnqueueRejectedStaleAdmission {
+		t.Fatalf("AddWithAdmission result = %+v, want stale-readiness rejection", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 0 {
 		t.Fatalf("stale token inserted queue items: %+v", got)
 	}
 }
 
-func TestAddWithReadinessRejectsTokenWhenConnectionIsNoLongerReady(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	token, err := p.EnsureVoiceReady("user")
-	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
-	}
-	p.VoiceConnection.Lock()
-	p.VoiceConnection.Ready = false
-	p.VoiceConnection.Unlock()
+func TestAddWithAdmissionAcceptsAppStateWhenSDKConnectionNotReady(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	p.Player.SetPlaying(true)
+	existing := &GuildQueueItem{Video: youtube.VideoResponse{VideoID: "already-queued", Title: "already queued"}}
+	p.Queue.Items = []*GuildQueueItem{existing}
+	p.playbackState.SetCurrent(SongInfo{Title: "current song", VideoID: "current-id"})
+	beforeCurrent := p.playbackState.Current()
+	beforeEpoch := p.playbackEpoch.Load()
+	vc := p.VoiceConnection
+	vc.Lock()
+	vc.Ready = false
+	vc.Unlock()
 
-	result := addWithReadinessForTest(p, token, "user", "song-not-ready")
-	if result.Accepted || result.Rejection != EnqueueRejectedStaleReadiness {
-		t.Fatalf("AddWithReadiness result = %+v, want stale-readiness rejection", result)
+	joinCalls := 0
+	p.userVoiceJoin = func(string) (*discordgo.VoiceConnection, error) {
+		joinCalls++
+		return nil, nil
 	}
-	if got := p.GetQueueSnapshot(); len(got) != 0 {
-		t.Fatalf("unready connection token inserted queue items: %+v", got)
+	token, err := p.PrepareQueueAdmission("user")
+	if err != nil {
+		t.Fatalf("PrepareQueueAdmission: %v", err)
+	}
+	result := addWithAdmissionForTest(p, token, "user", "song-not-ready")
+	if !result.Accepted || result.Rejection != "" {
+		t.Fatalf("AddWithAdmission result = %+v, want app-owned queue insertion accepted", result)
+	}
+	if joinCalls != 0 {
+		t.Fatalf("userVoiceJoin called %d times, want no join for same-channel busy admission", joinCalls)
+	}
+	if got := p.playbackEpoch.Load(); got != beforeEpoch {
+		t.Fatalf("playback epoch changed from %d to %d during queue-only admission", beforeEpoch, got)
+	}
+	if got := p.playbackState.Current(); got == nil || beforeCurrent == nil || got.Title != beforeCurrent.Title || got.VideoID != beforeCurrent.VideoID {
+		t.Fatalf("current playback state changed during queue-only admission: got %+v, before %+v", got, beforeCurrent)
+	}
+	if got := p.GetQueueSnapshot(); len(got) != 2 || got[0].Video.VideoID != "already-queued" || got[1].Video.VideoID != "song-not-ready" {
+		t.Fatalf("queue after admission with SDK Ready=false = %+v, want existing plus inserted item", got)
+	}
+	vc.RLock()
+	stillNotReady := !vc.Ready
+	vc.RUnlock()
+	if !stillNotReady {
+		t.Fatal("queue-only admission changed the SDK connection Ready field")
 	}
 }
 
-func TestAddWithReadinessRejectsTokenAfterSameChannelRecovery(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	oldToken, err := p.EnsureVoiceReady("user")
+func TestAddWithAdmissionRejectsTokenAfterSameChannelRecovery(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	oldToken, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 	recovered := &discordgo.VoiceConnection{Ready: true, ChannelID: "voice-a"}
 	p.configureVoiceRecovery(1)
@@ -142,27 +176,27 @@ func TestAddWithReadinessRejectsTokenAfterSameChannelRecovery(t *testing.T) {
 	if gotConnection != recovered {
 		t.Fatalf("recovery connection = %p, want %p", gotConnection, recovered)
 	}
-	newToken, err := p.EnsureVoiceReady("user")
+	newToken, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady after recovery: %v", err)
+		t.Fatalf("PrepareQueueAdmission after recovery: %v", err)
 	}
 	if newToken.connection != recovered {
 		t.Fatal("fresh readiness token is not bound to recovered connection")
 	}
-	if result := addWithReadinessForTest(p, oldToken, "user", "song-stale"); result.Accepted || result.Rejection != EnqueueRejectedStaleReadiness {
+	if result := addWithAdmissionForTest(p, oldToken, "user", "song-stale"); result.Accepted || result.Rejection != EnqueueRejectedStaleAdmission {
 		t.Fatalf("old same-channel token result = %+v, want stale-readiness rejection", result)
 	}
-	if result := addWithReadinessForTest(p, newToken, "user", "song-current"); !result.Accepted {
+	if result := addWithAdmissionForTest(p, newToken, "user", "song-current"); !result.Accepted {
 		t.Fatalf("fresh post-recovery token was rejected: %+v", result)
 	}
 }
 
-func TestAddWithReadinessRejectsWhileResetOwnsQueueMutex(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+func TestAddWithAdmissionRejectsWhileResetOwnsQueueMutex(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 
 	p.Queue.Mutex.Lock()
@@ -174,16 +208,16 @@ func TestAddWithReadinessRejectsWhileResetOwnsQueueMutex(t *testing.T) {
 	waitForResetGate(t, p)
 
 	addDone := make(chan EnqueueResult, 1)
-	go func() { addDone <- addWithReadinessForTest(p, token, "user", "song-during-reset") }()
+	go func() { addDone <- addWithAdmissionForTest(p, token, "user", "song-during-reset") }()
 	select {
 	case result := <-addDone:
 		if result.Accepted || result.Rejection != EnqueueRejectedResetInProgress {
 			p.Queue.Mutex.Unlock()
-			t.Fatalf("AddWithReadiness result during reset = %+v, want reset-in-progress rejection", result)
+			t.Fatalf("AddWithAdmission result during reset = %+v, want reset-in-progress rejection", result)
 		}
 	case <-time.After(time.Second):
 		p.Queue.Mutex.Unlock()
-		t.Fatal("AddWithReadiness waited on Queue.Mutex instead of rejecting at the reset gate")
+		t.Fatal("AddWithAdmission waited on Queue.Mutex instead of rejecting at the reset gate")
 	}
 	p.Queue.Mutex.Unlock()
 	select {
@@ -194,14 +228,14 @@ func TestAddWithReadinessRejectsWhileResetOwnsQueueMutex(t *testing.T) {
 }
 
 func TestAcceptedAdmissionMayBeClearedByLaterReset(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
-	if result := addWithReadinessForTest(p, token, "user", "song-accepted"); !result.Accepted {
-		t.Fatalf("AddWithReadiness result = %+v, want accepted", result)
+	if result := addWithAdmissionForTest(p, token, "user", "song-accepted"); !result.Accepted {
+		t.Fatalf("AddWithAdmission result = %+v, want accepted", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 1 {
 		t.Fatalf("queue before Reset has %d item(s), want 1", len(got))
@@ -213,26 +247,26 @@ func TestAcceptedAdmissionMayBeClearedByLaterReset(t *testing.T) {
 	}
 }
 
-func TestAddWithReadinessRejectsTokenAfterResetCompletes(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+func TestAddWithAdmissionRejectsTokenAfterResetCompletes(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 	p.Reset(context.Background(), &GuildQueueItemInteraction{})
 
-	result := addWithReadinessForTest(p, token, "user", "song-after-reset")
-	if result.Accepted || result.Rejection != EnqueueRejectedStaleReadiness {
-		t.Fatalf("AddWithReadiness after completed Reset = %+v, want stale-readiness rejection", result)
+	result := addWithAdmissionForTest(p, token, "user", "song-after-reset")
+	if result.Accepted || result.Rejection != EnqueueRejectedStaleAdmission {
+		t.Fatalf("AddWithAdmission after completed Reset = %+v, want stale-readiness rejection", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 0 {
 		t.Fatalf("old readiness token inserted after Reset: %+v", got)
 	}
 }
 
-func TestOlderVoiceReadinessLookupCannotSupersedeNewerJoin(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("unused")
+func TestOlderQueueAdmissionLookupCannotSupersedeNewerJoin(t *testing.T) {
+	p := newQueueAdmissionTestPlayer(t, "unused")
 	p.VoiceConnection = nil
 	p.VoiceChannelID = nil
 	aLookupStarted := make(chan struct{})
@@ -250,12 +284,12 @@ func TestOlderVoiceReadinessLookupCannotSupersedeNewerJoin(t *testing.T) {
 	}
 
 	type readinessOutcome struct {
-		token VoiceReadinessToken
+		token QueueAdmissionToken
 		err   error
 	}
 	aDone := make(chan readinessOutcome, 1)
 	go func() {
-		token, err := p.EnsureVoiceReady("user-a")
+		token, err := p.PrepareQueueAdmission("user-a")
 		aDone <- readinessOutcome{token: token, err: err}
 	}()
 	select {
@@ -264,9 +298,9 @@ func TestOlderVoiceReadinessLookupCannotSupersedeNewerJoin(t *testing.T) {
 		t.Fatal("user A did not reach the blocked voice-state lookup")
 	}
 
-	bToken, err := p.EnsureVoiceReady("user-b")
+	bToken, err := p.PrepareQueueAdmission("user-b")
 	if err != nil {
-		t.Fatalf("user B EnsureVoiceReady: %v", err)
+		t.Fatalf("user B PrepareQueueAdmission: %v", err)
 	}
 	close(releaseALookup)
 	var a readinessOutcome
@@ -281,7 +315,7 @@ func TestOlderVoiceReadinessLookupCannotSupersedeNewerJoin(t *testing.T) {
 	if a.token.connection != nil {
 		t.Fatal("older user A request returned a readiness token after it was superseded")
 	}
-	if result := addWithReadinessForTest(p, bToken, "user-b", "song-b"); !result.Accepted {
+	if result := addWithAdmissionForTest(p, bToken, "user-b", "song-b"); !result.Accepted {
 		t.Fatalf("user B's superseding token was rejected: %+v", result)
 	}
 	if got := p.GetQueueSnapshot(); len(got) != 1 || got[0].Video.VideoID != "song-b" {
@@ -290,19 +324,19 @@ func TestOlderVoiceReadinessLookupCannotSupersedeNewerJoin(t *testing.T) {
 }
 
 func TestAddLinearizesBeforeConcurrentResetThenResetClearsQueue(t *testing.T) {
-	p := newVoiceReadinessTestPlayer("voice-a")
-	cleanupVoiceReadinessTestPlayer(t, p)
-	token, err := p.EnsureVoiceReady("user")
+	p := newQueueAdmissionTestPlayer(t, "voice-a")
+	cleanupQueueAdmissionTestPlayer(t, p)
+	token, err := p.PrepareQueueAdmission("user")
 	if err != nil {
-		t.Fatalf("EnsureVoiceReady: %v", err)
+		t.Fatalf("PrepareQueueAdmission: %v", err)
 	}
 
-	// Hold the final queue commit while AddWithReadiness acquires its lifecycle
+	// Hold the final queue commit while AddWithAdmission acquires its lifecycle
 	// locks. Reset must wait behind that commit; once released, Add is accepted
 	// and the later Reset clears the queue.
 	p.Queue.Mutex.Lock()
 	addDone := make(chan EnqueueResult, 1)
-	go func() { addDone <- addWithReadinessForTest(p, token, "user", "song-before-reset") }()
+	go func() { addDone <- addWithAdmissionForTest(p, token, "user", "song-before-reset") }()
 	waitForAdmissionLocksHeld(t, p)
 	resetDone := make(chan struct{})
 	go func() {
@@ -312,7 +346,7 @@ func TestAddLinearizesBeforeConcurrentResetThenResetClearsQueue(t *testing.T) {
 	p.Queue.Mutex.Unlock()
 	result := receiveEnqueueResult(t, addDone)
 	if !result.Accepted {
-		t.Fatalf("AddWithReadiness result = %+v, want accepted before Reset", result)
+		t.Fatalf("AddWithAdmission result = %+v, want accepted before Reset", result)
 	}
 	select {
 	case <-resetDone:
@@ -365,7 +399,7 @@ func waitForAdmissionLocksHeld(t *testing.T, p *GuildPlayer) {
 		}
 		select {
 		case <-deadline.C:
-			t.Fatal("AddWithReadiness did not acquire both admission locks")
+			t.Fatal("AddWithAdmission did not acquire both admission locks")
 		case <-ticker.C:
 		}
 	}
@@ -377,7 +411,7 @@ func receiveEnqueueResult(t *testing.T, result <-chan EnqueueResult) EnqueueResu
 	case got := <-result:
 		return got
 	case <-time.After(2 * time.Second):
-		t.Fatal("AddWithReadiness did not return")
+		t.Fatal("AddWithAdmission did not return")
 		return EnqueueResult{}
 	}
 }
