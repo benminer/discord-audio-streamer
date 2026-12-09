@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -403,64 +404,56 @@ func TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue(t *testing.T) {
 	}
 }
 
-// TestFavoritesAdmissionLockSpanIsContinuous pauses the handler inside the
-// locked recheck and checks the lock from another goroutine, then confirms the
-// enqueue also holds it. A release/reacquire between the recheck and the
-// enqueue would be observable here (or in the enqueue assertion).
-func TestFavoritesAdmissionLockSpanIsContinuous(t *testing.T) {
-	const guildID = "continuity-guild"
+// installAdmissionObserver records admission lock lifetimes for the duration of
+// the test and restores the previous observer on cleanup.
+func installAdmissionObserver(t *testing.T, fn func(event, guildID string)) {
+	t.Helper()
+	prev := admissionLockObserver
+	admissionLockObserver = fn
+	t.Cleanup(func() { admissionLockObserver = prev })
+}
+
+func snapshotEvents(mu *sync.Mutex, events []string) []string {
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]string(nil), events...)
+}
+
+// TestFavoritesAdmissionSingleLockLifetime uses lock instrumentation to assert
+// exactly one acquisition and one release per handler call, with the enqueue
+// strictly between them. A release/reacquire between the recheck and the
+// enqueue adds extra acquire/release events and fails; an enqueue outside the
+// lock changes the ordering and fails.
+func TestFavoritesAdmissionSingleLockLifetime(t *testing.T) {
+	const guildID = "lifetime-guild"
 	f := newTestFixture()
 	defer f.db.Close()
 	f.db.AddFavorite("test-user", guildID, "v1", "Song 1", "url1")
 
-	atRecheck := make(chan struct{})
-	continueToEnqueue := make(chan struct{})
-	calls := 0
-	f.manager.blockedVideoLookup = func(g string) (map[string]bool, error) {
-		calls++
-		if calls == 2 {
-			close(atRecheck)
-			<-continueToEnqueue // pause inside the locked section, before enqueue
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	installAdmissionObserver(t, func(event, g string) {
+		if g == guildID {
+			record(event)
 		}
-		return f.db.GetBlockedVideoIDs(g)
-	}
-	enqueueHeldLock := false
+	})
 	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
-		enqueueHeldLock = admissionLockHeld(guildID)
-		f.record("enqueue")
+		record("enqueue")
 	}
 
-	done := make(chan struct{})
-	go func() {
-		span := sentry.StartTransaction(context.Background(), "test")
-		f.manager.handleQueueFavorite(context.Background(), span, &Interaction{
-			GuildID: guildID,
-			Member:  MemberData{User: UserData{ID: "test-user"}},
-		}, 1)
-		close(done)
-	}()
+	span := sentry.StartTransaction(context.Background(), "test")
+	f.manager.handleQueueFavorite(context.Background(), span, &Interaction{
+		GuildID: guildID,
+		Member:  MemberData{User: UserData{ID: "test-user"}},
+	}, 1)
 
-	select {
-	case <-atRecheck:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler never reached the recheck")
-	}
-	// The handler is paused in the locked gap; from this goroutine the lock must
-	// still be held — a release before the enqueue would make this succeed.
-	if !admissionLockHeld(guildID) {
-		t.Fatal("admission lock was not held between the recheck and the enqueue")
-	}
-	close(continueToEnqueue)
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleQueueFavorite did not complete")
-	}
-	if !enqueueHeldLock {
-		t.Fatal("enqueue did not run while holding the admission lock")
-	}
-	if admissionLockHeld(guildID) {
-		t.Fatal("admission lock still held after the handler completed")
+	if got, want := snapshotEvents(&mu, events), []string{"acquire", "enqueue", "release"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("admission lock lifetime events = %v, want %v", got, want)
 	}
 }
 
@@ -495,20 +488,18 @@ func TestGuildAdmissionLockReleasedAfterPanic(t *testing.T) {
 	}
 }
 
-// TestNeverPlayTakesAdmissionLock asserts handleNeverPlay serializes its block
-// write with the shared guild admission lock: it must wait while the lock is
-// held and then complete.
-func TestNeverPlayTakesAdmissionLock(t *testing.T) {
+// TestNeverPlayOwnsAdmissionLockAtWrite asserts the admission lock is held at
+// the actual block write (via the blockVideoWrite seam) and that the write sits
+// in exactly one lock lifetime via instrumentation. Moving the write outside
+// the lock fails the ownership check; splitting the section fails the lifetime
+// ordering check.
+func TestNeverPlayOwnsAdmissionLockAtWrite(t *testing.T) {
+	const guildID = "neverplay-write-guild"
 	f := newTestFixture()
 	defer f.db.Close()
 
 	item := &controller.GuildQueueItem{Video: youtube.VideoResponse{VideoID: "v1", Title: "Song 1"}}
-	// playerLookup runs immediately before the lock is taken, giving a barrier
-	// that the handler is past its pre-lock setup and about to acquire the lock.
-	preLock := make(chan struct{})
-	var preOnce sync.Once
 	f.manager.playerLookup = func(string) *controller.GuildPlayer {
-		preOnce.Do(func() { close(preLock) })
 		return &controller.GuildPlayer{
 			Player:      &audio.Player{},
 			Queue:       &controller.GuildQueue{},
@@ -516,54 +507,37 @@ func TestNeverPlayTakesAdmissionLock(t *testing.T) {
 		}
 	}
 
-	const guildID = "neverplay-lock-guild"
-	lock := guildAdmissionLock(guildID)
-	lock.Lock()
-	// Unconditional cleanup: never leave the guild lock held if the test aborts.
-	released := false
-	defer func() {
-		if !released {
-			lock.Unlock()
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	installAdmissionObserver(t, func(event, g string) {
+		if g == guildID {
+			record(event)
 		}
-	}()
-
-	done := make(chan Response, 1)
-	go func() {
-		done <- f.manager.handleNeverPlay(&Interaction{
-			GuildID: guildID,
-			Member:  MemberData{User: UserData{ID: "test-user"}},
-		})
-	}()
-
-	select {
-	case <-preLock:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleNeverPlay never reached its pre-lock setup")
-	}
-	// Past pre-lock setup, its next blocking step is the admission lock, which
-	// this test holds: the block must not be written yet.
-	if blocked, err := f.db.GetBlockedVideoIDs(guildID); err != nil {
-		t.Fatalf("GetBlockedVideoIDs: %v", err)
-	} else if blocked["v1"] {
-		t.Fatal("handleNeverPlay wrote the block without holding the admission lock")
-	}
-	select {
-	case <-done:
-		t.Fatal("handleNeverPlay completed while the admission lock was held")
-	default:
-	}
-
-	lock.Unlock()
-	released = true
-	select {
-	case resp := <-done:
-		if !strings.Contains(resp.Data.Content, "has been blocked") {
-			t.Fatalf("handleNeverPlay response = %q", resp.Data.Content)
+	})
+	f.manager.blockVideoWrite = func(g, videoID, title, url string) error {
+		if admissionLockHeld(guildID) {
+			record("write")
+		} else {
+			record("write-unlocked")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleNeverPlay did not complete after the lock was released")
+		return f.db.BlockVideo(g, videoID, title, url)
 	}
 
+	resp := f.manager.handleNeverPlay(&Interaction{
+		GuildID: guildID,
+		Member:  MemberData{User: UserData{ID: "test-user"}},
+	})
+	if !strings.Contains(resp.Data.Content, "has been blocked") {
+		t.Fatalf("handleNeverPlay response = %q", resp.Data.Content)
+	}
+	if got, want := snapshotEvents(&mu, events), []string{"acquire", "write", "release"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("admission lock lifetime events = %v, want %v", got, want)
+	}
 	blocked, err := f.db.GetBlockedVideoIDs(guildID)
 	if err != nil {
 		t.Fatalf("GetBlockedVideoIDs: %v", err)

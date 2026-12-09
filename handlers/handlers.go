@@ -188,6 +188,10 @@ type Manager struct {
 	// without constructing a real Controller (which opens a Discord session).
 	// Nil uses Controller.GetDB.
 	dbLookup func() *database.Database
+	// blockVideoWrite writes a guild's never-play block. Tests override it to
+	// assert the admission lock is held at the actual write. Nil uses
+	// Database.BlockVideo.
+	blockVideoWrite func(guildID, videoID, title, url string) error
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
