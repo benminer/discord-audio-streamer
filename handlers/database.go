@@ -398,9 +398,14 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		transaction.Finish()
 	}()
 
+	// Visibility: the /favorites song_number route is a deferred (Type 5)
+	// interaction without the ephemeral flag, so Discord makes every follow-up in
+	// this flow public. The defer, not the per-follow-up flag, decides visibility,
+	// and the success reply is public; every reply below therefore requests
+	// ephemeral=false so the code matches what Discord actually delivers.
 	db := manager.getDB()
 	if db == nil {
-		manager.SendError(interaction, "Database is not available.", true)
+		manager.SendError(interaction, "Database is not available.", false)
 		return
 	}
 
@@ -409,19 +414,19 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	if err != nil {
 		log.Errorf("Error fetching favorites for queue: %v", err)
 		sentryhelper.CaptureException(ctx, err)
-		manager.SendError(interaction, "Failed to fetch favorites.", true)
+		manager.SendError(interaction, "Failed to fetch favorites.", false)
 		return
 	}
 
 	if index < 1 || index > len(records) {
 		// Same wording as /unfavorite's out-of-range path.
-		manager.SendError(interaction, "That number isn't in your favorites list.", true)
+		manager.SendError(interaction, "That number isn't in your favorites list.", false)
 		return
 	}
 
 	videoID := records[index-1].VideoID
 	if videoID == "" {
-		manager.SendError(interaction, "That favorite has no video reference. Try saving it again while it plays.", true)
+		manager.SendError(interaction, "That favorite has no video reference. Try saving it again while it plays.", false)
 		return
 	}
 
@@ -438,11 +443,11 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	if err != nil {
 		log.Errorf("Error checking blocked videos: %v", err)
 		sentryhelper.CaptureException(ctx, err)
-		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", false)
 		return
 	}
 	if blocked[videoResponse.VideoID] {
-		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), false)
 		return
 	}
 
@@ -451,21 +456,30 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	// handler does not duplicate GetMemberVoiceState/ShouldJoinVoice. PROVISIONAL:
 	// this tracks the unapproved lifecycle acceptance API.
 	player := manager.getPlayer(interaction.GuildID)
+	if player == nil {
+		// GetPlayer returns nil when the audio player fails to initialize (e.g.
+		// opus encoder init). Handle it explicitly: this runs in a deferred
+		// interaction, so a panic here would finish with no reply.
+		log.Errorf("player initialization failed for guild %s", interaction.GuildID)
+		sentryhelper.CaptureException(ctx, fmt.Errorf("GetPlayer returned nil for guild %s", interaction.GuildID))
+		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", false)
+		return
+	}
 	token, err := manager.voiceReadyFor(player, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, controller.ErrUserNotInVoiceChannel):
-			manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", true)
+			manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", false)
 		case errors.Is(err, controller.ErrVoiceResetInProgress):
-			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", true)
+			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
 		case errors.Is(err, controller.ErrVoiceBusyInOtherChannel),
 			errors.Is(err, controller.ErrVoiceTransitionInProgress),
 			errors.Is(err, controller.ErrVoiceLifecycleChanged):
-			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", true)
+			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
 		default:
 			log.Errorf("Error preparing voice readiness: %v", err)
 			sentryhelper.CaptureException(ctx, err)
-			manager.SendError(interaction, "Error getting voice state: "+err.Error(), true)
+			manager.SendError(interaction, "Error getting voice state: "+err.Error(), false)
 		}
 		return
 	}
@@ -496,21 +510,21 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	if admissionErr != nil {
 		log.Errorf("Error re-checking blocked videos: %v", admissionErr)
 		sentryhelper.CaptureException(ctx, admissionErr)
-		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", true)
+		manager.SendError(interaction, "Couldn't verify the blocked-song list right now. Please try again shortly.", false)
 		return
 	}
 	if admissionBlocked {
-		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
+		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), false)
 		return
 	}
 	if !result.Accepted {
 		switch result.Rejection {
 		case controller.EnqueueRejectedResetInProgress:
-			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", true)
+			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
 		case controller.EnqueueRejectedStaleReadiness:
-			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", true)
+			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
 		default:
-			manager.SendFollowup(ctx, interaction, "", "Couldn't queue that from your favorites. Please try again.", true)
+			manager.SendFollowup(ctx, interaction, "", "Couldn't queue that from your favorites. Please try again.", false)
 		}
 		return
 	}

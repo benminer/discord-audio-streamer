@@ -62,6 +62,9 @@ func TestFavoritesRejectedAdmissionHasNoQueuedClaim(t *testing.T) {
 			if strings.Contains(payload, "Queued") {
 				t.Fatalf("a rejected admission claimed success: %q", payload)
 			}
+			if strings.Contains(payload, "\"flags\":64") {
+				t.Fatalf("reply sent ephemeral; the public defer makes this flow public: %q", payload)
+			}
 		})
 	}
 }
@@ -117,6 +120,50 @@ func TestFavoritesVoiceReadinessErrors(t *testing.T) {
 			if enqueueCalled {
 				t.Fatal("the insert must not run when readiness fails")
 			}
+			if strings.Contains(payload, "\"flags\":64") {
+				t.Fatalf("reply sent ephemeral; the public defer makes this flow public: %q", payload)
+			}
 		})
+	}
+}
+
+// TestFavoritesQueueDeferIsPublic asserts the async /favorites song_number route
+// defers publicly (no ephemeral flag), which is what makes every follow-up public.
+func TestFavoritesQueueDeferIsPublic(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	withFavorite(f)
+
+	it := &Interaction{
+		Type:      2,
+		GuildID:   "test-guild",
+		ChannelID: "chan-1",
+		Member:    MemberData{User: UserData{ID: "test-user", Username: "tester"}},
+		Data:      InteractionData{Name: "favorites", Options: []InteractionOption{{Name: "song_number", Value: "1"}}},
+	}
+	resp := f.manager.HandleInteraction(it)
+	if resp.Type != 5 {
+		t.Fatalf("response type = %d, want 5 (deferred)", resp.Type)
+	}
+	if resp.Data.Flags != 0 {
+		t.Fatalf("defer flags = %d, want 0 (public)", resp.Data.Flags)
+	}
+	_ = f.waitPayload(time.Second) // drain the async follow-up
+}
+
+// TestFavoritesNilPlayerReply asserts a failed player initialization returns an
+// explicit reply instead of finishing the deferred interaction with none.
+func TestFavoritesNilPlayerReply(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	withFavorite(f)
+	f.manager.playerLookup = func(string) *controller.GuildPlayer { return nil }
+
+	payload := runFavoritesQueue(t, f)
+	if !strings.Contains(payload, "Couldn't prepare the player right now") {
+		t.Fatalf("payload = %q, want the explicit player-init failure reply", payload)
+	}
+	if strings.Contains(payload, "\"flags\":64") {
+		t.Fatalf("reply sent ephemeral; the public defer makes this flow public: %q", payload)
 	}
 }
