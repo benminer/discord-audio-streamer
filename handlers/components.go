@@ -21,25 +21,13 @@ func (manager *Manager) handleMessageComponent(interaction *Interaction) Respons
 	action, guildID, ok := discord.ParseButtonCustomID(interaction.Data.CustomID)
 	if !ok {
 		log.Errorf("Invalid button custom_id: %s", interaction.Data.CustomID)
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Invalid button interaction",
-				Flags:   64,
-			},
-		}
+		return ephemeralReply("Invalid button interaction")
 	}
 
 	// Verify guild ID matches
 	if guildID != interaction.GuildID {
 		log.Errorf("Guild ID mismatch: button for %s, interaction from %s", guildID, interaction.GuildID)
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Guild mismatch",
-				Flags:   64,
-			},
-		}
+		return ephemeralReply("Guild mismatch")
 	}
 
 	log.Debugf("Button clicked: %s in guild %s", action, guildID)
@@ -67,12 +55,6 @@ func (manager *Manager) handleMessageComponent(interaction *Interaction) Respons
 		return manager.handlePause(ctx, interaction)
 	default:
 		log.Errorf("Unknown button action: %s", action)
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Unknown button action",
-				Flags:   64,
-			},
-		}
+		return ephemeralReply("Unknown button action")
 	}
 }
