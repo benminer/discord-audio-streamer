@@ -95,7 +95,7 @@ func (manager *Manager) handlePause(ctx context.Context, interaction *Interactio
 func (manager *Manager) handleResume(ctx context.Context, interaction *Interaction) Response {
 	userName := interaction.Member.User.Username
 	player := manager.Controller.GetPlayer(interaction.GuildID)
-	player.LastActivityAt = time.Now()
+	player.MarkActivity()
 
 	if !player.Player.IsPlaying() {
 		hint := manager.Hints.ShowIfApplicable(interaction.GuildID)

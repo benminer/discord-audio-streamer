@@ -260,6 +260,10 @@ func (p *GuildPlayer) recoverVoiceForEpoch(epoch uint64) {
 		return
 	}
 	p.voiceRecoveryActive = true
+	// A token belongs to the connection that was ready before recovery began.
+	// Invalidate it immediately, including if discordgo reuses the same
+	// VoiceConnection pointer/channel when recovery rejoins.
+	p.voiceLifecycleGeneration++
 	ctx := p.voiceRecoveryCtx
 	exhausted := p.reconnectAttempts >= p.maxReconnectAttempts
 	if !exhausted {
@@ -276,6 +280,16 @@ func (p *GuildPlayer) recoverVoiceForEpoch(epoch uint64) {
 // Keep ownership throughout bounded retries, including transition contention.
 // A later user join/reset cancels ctx and prevents every retry/failure effect.
 func (p *GuildPlayer) retryVoiceRecovery(ctx context.Context) {
+	p.retryVoiceRecoveryWithOwnership(ctx, false)
+}
+
+// retryVoiceRecoveryOwned is used from runVoiceRecovery while it holds the
+// voice I/O operation lease.
+func (p *GuildPlayer) retryVoiceRecoveryOwned(ctx context.Context) {
+	p.retryVoiceRecoveryWithOwnership(ctx, true)
+}
+
+func (p *GuildPlayer) retryVoiceRecoveryWithOwnership(ctx context.Context, operationHeld bool) {
 	p.voiceLifecycleMu.Lock()
 	if !p.ownsVoiceRecoveryLocked(ctx) {
 		p.voiceLifecycleMu.Unlock()
@@ -285,7 +299,11 @@ func (p *GuildPlayer) retryVoiceRecovery(ctx context.Context) {
 	exhausted := attempt >= p.maxReconnectAttempts
 	p.voiceLifecycleMu.Unlock()
 	if exhausted {
-		p.handleVoiceRecoveryFailure(ctx)
+		if operationHeld {
+			p.handleVoiceRecoveryFailureOwned(ctx)
+		} else {
+			p.handleVoiceRecoveryFailure(ctx)
+		}
 		return
 	}
 	go func() {
@@ -311,7 +329,7 @@ func (p *GuildPlayer) finishFailedUserVoiceJoin(generation uint64) {
 	defer p.playbackEventsMu.Unlock()
 	p.voiceLifecycleMu.Lock()
 	defer p.voiceLifecycleMu.Unlock()
-	if p.voiceLifecycleGeneration == generation && !p.voiceRecoveryEnabled && !p.voiceRecoveryActive {
+	if p.voiceLifecycleGeneration == generation && !p.resetInProgress && !p.voiceRecoveryEnabled && !p.voiceRecoveryActive {
 		p.playbackRecovering.Store(false)
 	}
 }
