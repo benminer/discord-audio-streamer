@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -152,12 +153,25 @@ func TestFavoritesQueueDeferIsPublic(t *testing.T) {
 }
 
 // TestFavoritesNilPlayerReply asserts a failed player initialization returns an
-// explicit reply instead of finishing the deferred interaction with none.
+// explicit reply instead of finishing the deferred interaction with none, and
+// that neither readiness nor admission runs (so moving them before the guard
+// cannot pass).
 func TestFavoritesNilPlayerReply(t *testing.T) {
 	f := newTestFixture()
 	defer f.db.Close()
 	withFavorite(f)
 	f.manager.playerLookup = func(string) *controller.GuildPlayer { return nil }
+
+	readinessCalled := false
+	f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
+		readinessCalled = true
+		return controller.VoiceReadinessToken{}, nil
+	}
+	admissionCalled := false
+	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+		admissionCalled = true
+		return controller.EnqueueResult{Accepted: true}
+	}
 
 	payload := runFavoritesQueue(t, f)
 	if !strings.Contains(payload, "Couldn't prepare the player right now") {
@@ -165,5 +179,30 @@ func TestFavoritesNilPlayerReply(t *testing.T) {
 	}
 	if strings.Contains(payload, "\"flags\":64") {
 		t.Fatalf("reply sent ephemeral; the public defer makes this flow public: %q", payload)
+	}
+	if readinessCalled {
+		t.Fatal("readiness ran despite a nil player")
+	}
+	if admissionCalled {
+		t.Fatal("admission ran despite a nil player")
+	}
+}
+
+// TestFavoritesStaleVideoReplyIsPublic asserts the shared YouTube lookup failure
+// is requested public under the public /favorites defer (no ephemeral flag).
+func TestFavoritesStaleVideoReplyIsPublic(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	withFavorite(f)
+	f.manager.youtubeVideoLookup = func(context.Context, string) (youtube.VideoResponse, error) {
+		return youtube.VideoResponse{}, errors.New("video removed")
+	}
+
+	payload := runFavoritesQueue(t, f)
+	if !strings.Contains(payload, "Couldn't fetch that video's details") {
+		t.Fatalf("payload = %q, want the shared lookup failure message", payload)
+	}
+	if strings.Contains(payload, "\"flags\":64") {
+		t.Fatalf("stale-video reply requested ephemeral under a public defer: %q", payload)
 	}
 }

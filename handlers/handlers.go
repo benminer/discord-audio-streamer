@@ -454,9 +454,9 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		if index, ok := favoriteQueueOption(interaction); ok {
 			finishTransaction = false // goroutine will finish
 			go manager.handleQueueFavorite(ctx, transaction, interaction, index)
-			// Public deferred response (no ephemeral flag): Discord derives every
-			// follow-up's visibility from this defer, so handleQueueFavorite sends
-			// all of its replies as public (the success reply is public too).
+			// Public deferred response (no ephemeral flag): the follow-up that
+			// completes this response inherits the defer's visibility, and
+			// handleQueueFavorite sends exactly one public reply per invocation.
 			return Response{Type: 5}
 		}
 		return manager.handleFavorites(interaction)

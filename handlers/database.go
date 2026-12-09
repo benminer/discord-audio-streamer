@@ -398,11 +398,14 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		transaction.Finish()
 	}()
 
-	// Visibility: the /favorites song_number route is a deferred (Type 5)
-	// interaction without the ephemeral flag, so Discord makes every follow-up in
-	// this flow public. The defer, not the per-follow-up flag, decides visibility,
-	// and the success reply is public; every reply below therefore requests
-	// ephemeral=false so the code matches what Discord actually delivers.
+	// Visibility: the /favorites song_number route defers (Type 5) without the
+	// ephemeral flag. The follow-up that completes the original response inherits
+	// the defer's visibility (public) under Discord's current behavior, so the
+	// single reply this handler sends is public regardless of its own flag. Every
+	// reply below requests ephemeral=false to match, and to stay correct if the
+	// defer is later completed differently: only completion of the original
+	// response inherits the defer's visibility, and later independent follow-ups
+	// may set their own (Discord recommends PATCH @original to complete the defer).
 	db := manager.getDB()
 	if db == nil {
 		manager.SendError(interaction, "Database is not available.", false)
@@ -431,7 +434,8 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	}
 
 	// Refresh metadata: the stored title/URL may be stale or the video removed.
-	videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID)
+	// Public, to match the public deferred /favorites route.
+	videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID, false)
 	if !ok {
 		return
 	}
@@ -477,9 +481,11 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 			errors.Is(err, controller.ErrVoiceLifecycleChanged):
 			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
 		default:
+			// Unexpected readiness failure: log/capture details but return stable
+			// public copy (no raw upstream error text).
 			log.Errorf("Error preparing voice readiness: %v", err)
 			sentryhelper.CaptureException(ctx, err)
-			manager.SendError(interaction, "Error getting voice state: "+err.Error(), false)
+			manager.SendError(interaction, "Couldn't prepare the voice connection right now. Please try again.", false)
 		}
 		return
 	}
