@@ -122,7 +122,8 @@ type GuildPlayer struct {
 	nowPlayingUpdatesMu        sync.Mutex
 	playbackEventsMu           sync.Mutex // serializes event acceptance with recovery invalidation
 	playbackEpoch              atomic.Uint64
-	activePlaybackInvocationID uint64 // protected by playbackEventsMu; fences late player events
+	activePlaybackInvocationID uint64    // protected by playbackEventsMu; fences late player events
+	playbackListenerOnce       sync.Once // one notification consumer for this process-lifetime guild player
 	playbackRecovering         atomic.Bool
 	playbackLoadsMu            sync.Mutex // epoch context and exact load-request identities
 	playbackEpochCtx           context.Context
@@ -160,7 +161,11 @@ type GuildPlayer struct {
 	updateMessage             func(*discord.FollowUpRequest) // test seam for handleAdd followups
 	idleCheckStop             chan struct{}
 	queueListenerStop         chan struct{}
-	playbackListenerStop      chan struct{}
+	playbackListenerStop      chan struct{} // test teardown; production lifetime follows the owning GuildPlayer
+	playbackListenerDone      chan struct{}
+	playbackEventReceived     func(audio.PlaybackNotification) // test seam before event acceptance
+	playbackEventProcessed    func(audio.PlaybackNotification) // test seam after event acceptance
+	resetFollowup             func(*GuildQueueItemInteraction, string)
 	loadListenerStop          chan struct{}
 	loadListenerDone          chan struct{}
 	// loadRetryDispatch launches a load-retry follow-up task. The nil default is
@@ -243,7 +248,8 @@ type GuildQueue struct {
 }
 
 type Controller struct {
-	// This is a map of guildID to the player for that guild
+	// Guild players remain owned by the controller for its process lifetime;
+	// there is currently no per-guild removal or shutdown path.
 	sessions map[string]*GuildPlayer
 	discord  *discordgo.Session
 	spotify  *spotifyclient.Client
@@ -438,10 +444,6 @@ func (p *GuildPlayer) Reset(ctx context.Context, interaction *GuildQueueItemInte
 	default:
 	}
 	select {
-	case p.playbackListenerStop <- struct{}{}:
-	default:
-	}
-	select {
 	case p.loadListenerStop <- struct{}{}:
 	default:
 	}
@@ -480,24 +482,28 @@ func (p *GuildPlayer) Reset(ctx context.Context, interaction *GuildQueueItemInte
 
 	p.LastActivityAt = time.Now()
 
-	// Restart all event listeners with fresh stop channels.
+	// Restart reset-scoped workers. The playback notification listener is
+	// process-lifetime for this GuildPlayer and must remain the sole consumer of
+	// Player.Notifications across reset epochs.
 	p.idleCheckStop = make(chan struct{})
 	p.queueListenerStop = make(chan struct{})
-	p.playbackListenerStop = make(chan struct{})
 	p.loadListenerStop = make(chan struct{})
 	p.startIdleChecker()
 	p.listenForQueueEvents()
-	p.listenForPlaybackEvents()
 	p.listenForLoadEvents()
 	p.startTTSWatcher()
 
 	// Fire the user-facing Discord followup outside any lock.
-	go discord.SendFollowup(&discord.FollowUpRequest{
-		Token:   interaction.InteractionToken,
-		AppID:   interaction.AppID,
-		UserID:  interaction.UserID,
-		Content: "the player has been reset",
-	})
+	if p.resetFollowup != nil {
+		p.resetFollowup(interaction, "the player has been reset")
+	} else {
+		go discord.SendFollowup(&discord.FollowUpRequest{
+			Token:   interaction.InteractionToken,
+			AppID:   interaction.AppID,
+			UserID:  interaction.UserID,
+			Content: "the player has been reset",
+		})
+	}
 }
 
 func (p *GuildPlayer) GetNext() *GuildQueueItem {
@@ -1101,7 +1107,10 @@ func (p *GuildPlayer) getIndexForItem(queueItem *GuildQueueItem) int {
 }
 
 func (p *GuildPlayer) listenForQueueEvents() {
+	stop := p.queueListenerStop
+	p.Queue.Mutex.Lock()
 	p.Queue.Listening = true
+	p.Queue.Mutex.Unlock()
 	go func() {
 		for {
 			select {
@@ -1138,7 +1147,7 @@ func (p *GuildPlayer) listenForQueueEvents() {
 					log.Debug("queue has been cleared")
 					// we don't stop playback here, we just dump the rest of the queue
 				}
-			case <-p.queueListenerStop:
+			case <-stop:
 				return
 			}
 		}
@@ -1330,13 +1339,24 @@ func (p *GuildPlayer) listenForLoadEvents() {
 }
 
 func (p *GuildPlayer) listenForPlaybackEvents() {
+	p.playbackListenerOnce.Do(p.startPlaybackEventListener)
+}
+
+func (p *GuildPlayer) startPlaybackEventListener() {
 	log.Tracef("listening for playback events")
+	stop := p.playbackListenerStop
+	done := make(chan struct{})
+	p.playbackListenerDone = done
 	go func() {
+		defer close(done)
 		for {
 			select {
 			case event, ok := <-p.Player.Notifications:
 				if !ok {
 					return
+				}
+				if p.playbackEventReceived != nil {
+					p.playbackEventReceived(event)
 				}
 				func() {
 					p.playbackEventsMu.Lock()
@@ -1639,7 +1659,10 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 						log.Warnf("Unknown playback event: %s", event.Event)
 					}
 				}()
-			case <-p.playbackListenerStop:
+				if p.playbackEventProcessed != nil {
+					p.playbackEventProcessed(event)
+				}
+			case <-stop:
 				return
 			}
 		}
@@ -1647,6 +1670,7 @@ func (p *GuildPlayer) listenForPlaybackEvents() {
 }
 
 func (p *GuildPlayer) startIdleChecker() {
+	stop := p.idleCheckStop
 	go func() {
 		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
@@ -1695,7 +1719,7 @@ func (p *GuildPlayer) startIdleChecker() {
 					p.Clear()
 					return
 				}
-			case <-p.idleCheckStop:
+			case <-stop:
 				log.Debugf("Stopping idle checker for guild %s", p.GuildID)
 				return
 			}
