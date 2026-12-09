@@ -1035,6 +1035,14 @@ func (p *GuildPlayer) PrepareQueueAdmission(userID string) (QueueAdmissionToken,
 	vc := p.VoiceConnection
 	storedChannel := p.VoiceChannelID
 	p.VoiceChannelMutex.RUnlock()
+	// For a busy player already recorded in the requester's channel, never
+	// turn an SDK-not-ready observation into a rejoin: that would invalidate
+	// active playback. This is a nonblocking routing hint only, not proof of a
+	// transport handshake. The final admission check below uses app state only.
+	sdkReadyHint := true
+	if vc != nil && storedChannel != nil && *storedChannel == requesterChannelID {
+		sdkReadyHint = snapshotVoiceReadyHint(vc)
+	}
 	p.playbackEventsMu.Lock()
 	p.voiceLifecycleMu.Lock()
 	if p.resetInProgress || p.voiceRecoveryActive || p.voiceOperation != nil || p.voiceLifecycleGeneration != baseline {
@@ -1046,7 +1054,11 @@ func (p *GuildPlayer) PrepareQueueAdmission(userID string) (QueueAdmissionToken,
 		}
 		return QueueAdmissionToken{}, ErrVoiceTransitionInProgress
 	}
-	if token, current := p.queueAdmissionTokenLocked(userID, requesterChannelID, vc, storedChannel); current {
+	if token, current, err := p.queueAdmissionTokenLocked(userID, requesterChannelID, vc, storedChannel, sdkReadyHint); err != nil {
+		p.voiceLifecycleMu.Unlock()
+		p.playbackEventsMu.Unlock()
+		return QueueAdmissionToken{}, err
+	} else if current {
 		p.voiceLifecycleMu.Unlock()
 		p.playbackEventsMu.Unlock()
 		return token, nil
@@ -1054,6 +1066,20 @@ func (p *GuildPlayer) PrepareQueueAdmission(userID string) (QueueAdmissionToken,
 	p.voiceLifecycleMu.Unlock()
 	p.playbackEventsMu.Unlock()
 	return p.joinVoiceChannelForLifecycleFromBaseline(userID, requesterChannelID, baseline)
+}
+
+// snapshotVoiceReadyHint reads the SDK Ready bit only when its lock can be
+// acquired immediately. It is used solely to avoid initiating a destructive
+// rejoin for an already-busy same-channel player. A true result is not a
+// transport readiness guarantee; admission and insertion do not read SDK
+// state.
+func snapshotVoiceReadyHint(vc *discordgo.VoiceConnection) bool {
+	if vc == nil || !vc.TryRLock() {
+		return false
+	}
+	ready := vc.Ready
+	vc.RUnlock()
+	return ready
 }
 
 func (p *GuildPlayer) getUserVoiceState(userID string) (*discord.VoiceState, error) {
@@ -1080,16 +1106,16 @@ func (p *GuildPlayer) lastActivityAt() time.Time {
 // queueAdmissionTokenLocked requires playbackEventsMu and voiceLifecycleMu.
 // It validates only controller-owned state and deliberately does not read the
 // SDK's mutable Ready or ChannelID fields.
-func (p *GuildPlayer) queueAdmissionTokenLocked(userID, channelID string, vc *discordgo.VoiceConnection, storedChannel *string) (QueueAdmissionToken, bool) {
+func (p *GuildPlayer) queueAdmissionTokenLocked(userID, channelID string, vc *discordgo.VoiceConnection, storedChannel *string, sdkReadyHint bool) (QueueAdmissionToken, bool, error) {
 	if p.resetInProgress || p.voiceRecoveryActive || p.voiceOperation != nil || p.playbackRecovering.Load() {
-		return QueueAdmissionToken{}, false
+		return QueueAdmissionToken{}, false, nil
 	}
 	p.VoiceChannelMutex.RLock()
 	currentVC := p.VoiceConnection
 	currentChannel := p.VoiceChannelID
 	p.VoiceChannelMutex.RUnlock()
 	if vc == nil || currentVC != vc || storedChannel == nil || currentChannel == nil || *storedChannel != *currentChannel {
-		return QueueAdmissionToken{}, false
+		return QueueAdmissionToken{}, false, nil
 	}
 	actualChannelID := *currentChannel
 	if actualChannelID != channelID {
@@ -1100,10 +1126,20 @@ func (p *GuildPlayer) queueAdmissionTokenLocked(userID, channelID string, vc *di
 			p.Queue.Mutex.Unlock()
 		}
 		if !busy {
-			return QueueAdmissionToken{}, false
+			return QueueAdmissionToken{}, false, nil
+		}
+	} else if !sdkReadyHint {
+		busy := p.Player != nil && p.Player.IsPlaying()
+		if p.Queue != nil {
+			p.Queue.Mutex.Lock()
+			busy = busy || len(p.Queue.Items) > 0
+			p.Queue.Mutex.Unlock()
+		}
+		if busy {
+			return QueueAdmissionToken{}, false, ErrVoiceTransitionInProgress
 		}
 	}
-	return QueueAdmissionToken{owner: p, guildID: p.GuildID, userID: userID, channelID: actualChannelID, requestedChannelID: channelID, generation: p.voiceLifecycleGeneration, playbackEpoch: p.playbackEpoch.Load(), connection: vc}, true
+	return QueueAdmissionToken{owner: p, guildID: p.GuildID, userID: userID, channelID: actualChannelID, requestedChannelID: channelID, generation: p.voiceLifecycleGeneration, playbackEpoch: p.playbackEpoch.Load(), connection: vc}, true, nil
 }
 
 // joinVoiceChannelForLifecycleFromBaseline serializes the Discord join/leave
