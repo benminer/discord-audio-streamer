@@ -22,6 +22,12 @@ func TestTokenAdmissionBeforeIdleCheckMakesIdleCheckerAbort(t *testing.T) {
 	// voiceOperation lease before blocking here, which gives the test a barrier
 	// proving it is about to observe the committed queue item.
 	p.Queue.Mutex.Lock()
+	queueLocked := true
+	defer func() {
+		if queueLocked {
+			p.Queue.Mutex.Unlock()
+		}
+	}()
 	p.activityMu.Lock()
 	p.LastActivityAt = time.Time{}
 	p.activityMu.Unlock()
@@ -31,6 +37,7 @@ func TestTokenAdmissionBeforeIdleCheckMakesIdleCheckerAbort(t *testing.T) {
 	p.startIdleChecker()
 	waitForVoiceOperation(t, p)
 	p.Queue.Mutex.Unlock()
+	queueLocked = false
 	waitForVoiceOperationReleased(t, p)
 
 	p.stopIdleChecker()

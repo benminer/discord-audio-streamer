@@ -41,9 +41,7 @@ func cleanupVoiceReadinessTestPlayer(t *testing.T, p *GuildPlayer) {
 		if p.playerCancel != nil {
 			p.playerCancel()
 		}
-		if p.idleCheckStop != nil {
-			close(p.idleCheckStop)
-		}
+		p.stopIdleChecker()
 		if p.queueListenerStop != nil {
 			close(p.queueListenerStop)
 		}
