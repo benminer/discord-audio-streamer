@@ -101,11 +101,12 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 	defer cancelOldEpoch()
 
 	for i := 0; i < 2; i++ {
-		oldIdle, oldQueue := p.idleCheckStop, p.queueListenerStop
+		oldQueue := p.queueListenerStop
 		p.Reset(context.Background(), &GuildQueueItemInteraction{})
 		// Reset-scoped workers are outside this slice. Ensure each old worker
 		// exits even if its best-effort nonblocking stop send raced startup.
-		close(oldIdle)
+		// Reset owns the idle-checker stop channel; closing it here can race
+		// with Reset implementations that close the captured channel directly.
 		close(oldQueue)
 	}
 	p.listenForLoadEvents()
