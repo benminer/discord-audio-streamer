@@ -23,40 +23,54 @@ import (
 // handleQueueFavorite takes it around its recheck + enqueue, so a /neverplay
 // block cannot commit between the admission recheck and the enqueue. Keyed by
 // guild ID; the process serves one bot instance.
-var admissionLocks sync.Map // guildID -> *admissionLock
-
-// admissionLockObserver, when set (tests), observes every admission lock
-// acquisition and release as ("acquire"|"release", guildID). It is nil in
-// production and never changes behavior. It exists so tests can assert a single
-// continuous lock lifetime instead of sampling lock state at a few instants.
-var admissionLockObserver func(event, guildID string)
-
-// admissionLock is a mutex that reports its lock lifetime to
-// admissionLockObserver.
+// admissionLock serializes blocklist writes with favorites admission for one
+// guild. It reports every acquisition and release to its observer, which is set
+// once at creation from the owning Manager (nil in production) and immutable
+// afterwards, so it cannot be installed/restored against another goroutine.
+//
+// The callbacks are panic-safe: a panicking acquire observer releases the mutex
+// before the panic propagates, and the release path defers the raw unlock before
+// invoking the release observer.
 type admissionLock struct {
-	guildID string
-	mu      sync.Mutex
+	guildID  string
+	observer func(event, guildID string)
+	mu       sync.Mutex
 }
 
 func (l *admissionLock) Lock() {
 	l.mu.Lock()
-	if admissionLockObserver != nil {
-		admissionLockObserver("acquire", l.guildID)
+	if l.observer != nil {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					l.mu.Unlock()
+					panic(r)
+				}
+			}()
+			l.observer("acquire", l.guildID)
+		}()
 	}
 }
 
 func (l *admissionLock) Unlock() {
-	if admissionLockObserver != nil {
-		admissionLockObserver("release", l.guildID)
+	defer l.mu.Unlock()
+	if l.observer != nil {
+		l.observer("release", l.guildID)
 	}
-	l.mu.Unlock()
 }
 
-func (l *admissionLock) TryLock() bool { return l.mu.TryLock() }
-
-func guildAdmissionLock(guildID string) *admissionLock {
-	lock, _ := admissionLocks.LoadOrStore(guildID, &admissionLock{guildID: guildID})
-	return lock.(*admissionLock)
+func (manager *Manager) guildAdmissionLock(guildID string) *admissionLock {
+	manager.admissionLocksMu.Lock()
+	defer manager.admissionLocksMu.Unlock()
+	if manager.admissionLocks == nil {
+		manager.admissionLocks = make(map[string]*admissionLock)
+	}
+	lock, ok := manager.admissionLocks[guildID]
+	if !ok {
+		lock = &admissionLock{guildID: guildID, observer: manager.admissionLockObserver}
+		manager.admissionLocks[guildID] = lock
+	}
+	return lock
 }
 
 // withGuildAdmissionLock runs fn while holding the guild's admission lock. The
@@ -64,7 +78,7 @@ func guildAdmissionLock(guildID string) *admissionLock {
 // cannot permanently lock out the guild. Callers must keep replies, network
 // work and skip logic outside fn.
 func (manager *Manager) withGuildAdmissionLock(guildID string, fn func()) {
-	lock := guildAdmissionLock(guildID)
+	lock := manager.guildAdmissionLock(guildID)
 	lock.Lock()
 	defer lock.Unlock()
 	fn()

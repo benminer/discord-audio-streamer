@@ -349,12 +349,12 @@ func TestFavoritesRouteListingAndInvalidOption(t *testing.T) {
 	}
 }
 
-// admissionLockHeld reports whether the caller currently holds the guild's
-// admission lock, by attempting a non-blocking acquisition.
-func admissionLockHeld(guildID string) bool {
-	lock := guildAdmissionLock(guildID)
-	if lock.TryLock() {
-		lock.Unlock()
+// lockHeld reports whether this fixture's guild admission lock is currently
+// held, touching the raw mutex so it does not emit observer events.
+func (f *testFixture) lockHeld(guildID string) bool {
+	lock := f.manager.guildAdmissionLock(guildID)
+	if lock.mu.TryLock() {
+		lock.mu.Unlock()
 		return false
 	}
 	return true
@@ -375,13 +375,13 @@ func TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue(t *testing.T) {
 	f.manager.blockedVideoLookup = func(g string) (map[string]bool, error) {
 		calls++
 		if calls == 2 { // the post-voice recheck
-			recheckHeldLock = admissionLockHeld(g)
+			recheckHeldLock = f.lockHeld(g)
 		}
 		return f.db.GetBlockedVideoIDs(g)
 	}
 	enqueueHeldLock := false
 	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
-		enqueueHeldLock = admissionLockHeld(guildID)
+		enqueueHeldLock = f.lockHeld(guildID)
 		f.record("enqueue")
 	}
 
@@ -402,15 +402,6 @@ func TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue(t *testing.T) {
 	if !enqueueHeldLock {
 		t.Fatal("enqueue ran after the admission lock was released (early unlock)")
 	}
-}
-
-// installAdmissionObserver records admission lock lifetimes for the duration of
-// the test and restores the previous observer on cleanup.
-func installAdmissionObserver(t *testing.T, fn func(event, guildID string)) {
-	t.Helper()
-	prev := admissionLockObserver
-	admissionLockObserver = fn
-	t.Cleanup(func() { admissionLockObserver = prev })
 }
 
 func snapshotEvents(mu *sync.Mutex, events []string) []string {
@@ -437,11 +428,11 @@ func TestFavoritesAdmissionSingleLockLifetime(t *testing.T) {
 		events = append(events, e)
 		mu.Unlock()
 	}
-	installAdmissionObserver(t, func(event, g string) {
+	f.manager.admissionLockObserver = func(event, g string) {
 		if g == guildID {
 			record(event)
 		}
-	})
+	}
 	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
 		record("enqueue")
 	}
@@ -483,7 +474,7 @@ func TestGuildAdmissionLockReleasedAfterPanic(t *testing.T) {
 	// handleQueueFavorite recovers the panic internally.
 	f.manager.handleQueueFavorite(context.Background(), span, interaction, 1)
 
-	if admissionLockHeld(guildID) {
+	if f.lockHeld(guildID) {
 		t.Fatal("admission lock leaked after a recovered panic")
 	}
 }
@@ -514,13 +505,13 @@ func TestNeverPlayOwnsAdmissionLockAtWrite(t *testing.T) {
 		events = append(events, e)
 		mu.Unlock()
 	}
-	installAdmissionObserver(t, func(event, g string) {
+	f.manager.admissionLockObserver = func(event, g string) {
 		if g == guildID {
 			record(event)
 		}
-	})
+	}
 	f.manager.blockVideoWrite = func(g, videoID, title, url string) error {
-		if admissionLockHeld(guildID) {
+		if f.lockHeld(guildID) {
 			record("write")
 		} else {
 			record("write-unlocked")
@@ -544,5 +535,51 @@ func TestNeverPlayOwnsAdmissionLockAtWrite(t *testing.T) {
 	}
 	if !blocked["v1"] {
 		t.Fatal("video was not blocked after handleNeverPlay")
+	}
+}
+
+// TestAdmissionLockNotStrandedByAcquireObserverPanic asserts an acquire-observer
+// panic cannot strand the mutex: the deferred unlock is registered before the
+// callback runs.
+func TestAdmissionLockNotStrandedByAcquireObserverPanic(t *testing.T) {
+	const guildID = "observer-acquire-panic-guild"
+	f := newTestFixture()
+	defer f.db.Close()
+	f.manager.admissionLockObserver = func(event, g string) {
+		if event == "acquire" {
+			panic("acquire observer panic")
+		}
+	}
+
+	func() {
+		defer func() { _ = recover() }()
+		f.manager.withGuildAdmissionLock(guildID, func() {})
+	}()
+
+	if f.lockHeld(guildID) {
+		t.Fatal("mutex stranded by an acquire observer panic")
+	}
+}
+
+// TestAdmissionLockNotStrandedByReleaseObserverPanic asserts a release-observer
+// panic still releases the underlying mutex, because the raw unlock is deferred
+// before the release callback runs.
+func TestAdmissionLockNotStrandedByReleaseObserverPanic(t *testing.T) {
+	const guildID = "observer-release-panic-guild"
+	f := newTestFixture()
+	defer f.db.Close()
+	f.manager.admissionLockObserver = func(event, g string) {
+		if event == "release" {
+			panic("release observer panic")
+		}
+	}
+
+	func() {
+		defer func() { _ = recover() }()
+		f.manager.withGuildAdmissionLock(guildID, func() {})
+	}()
+
+	if f.lockHeld(guildID) {
+		t.Fatal("mutex stranded by a release observer panic")
 	}
 }
