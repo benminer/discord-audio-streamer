@@ -172,7 +172,29 @@ func (manager *Manager) ParseInteraction(body []byte) (*Interaction, error) {
 	return &interaction, nil
 }
 
+// interactionNeedsPersistence reports whether an interaction requires the
+// database or the guild player. Only ping and help run without persistence;
+// every other route reads the database, initializes the player, or both.
+func interactionNeedsPersistence(interaction *Interaction) bool {
+	switch interaction.Data.Name {
+	case "ping", "help":
+		return false
+	default:
+		return true
+	}
+}
+
 func (manager *Manager) HandleInteraction(interaction *Interaction) (response Response) {
+	// Persistence is unavailable when the database failed to initialize
+	// (startup continues without persistence). Dispatching such an interaction
+	// would initialize the guild player through the nil database and panic, or
+	// return an empty deferred acknowledgement. Return a visible synchronous
+	// error instead; routes that need neither the database nor the player still
+	// run.
+	if manager.Controller != nil && manager.Controller.GetDB() == nil && interactionNeedsPersistence(interaction) {
+		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
+	}
+
 	// Handle Message Component interactions (button clicks) - Type 3
 	if interaction.Type == 3 {
 		return manager.handleMessageComponent(interaction)
