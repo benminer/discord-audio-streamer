@@ -476,10 +476,13 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 			manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", false)
 		case errors.Is(err, controller.ErrVoiceResetInProgress):
 			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
-		case errors.Is(err, controller.ErrVoiceBusyInOtherChannel),
-			errors.Is(err, controller.ErrVoiceTransitionInProgress),
+		case errors.Is(err, controller.ErrVoiceBusyInOtherChannel):
+			manager.SendFollowup(ctx, interaction, "", "The player is busy right now. Please try again.", false)
+		case errors.Is(err, controller.ErrVoiceTransitionInProgress),
 			errors.Is(err, controller.ErrVoiceLifecycleChanged):
-			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
+			// A transition may be an idle lease/teardown, not a connection change;
+			// keep the retry copy neutral about the cause.
+			manager.SendFollowup(ctx, interaction, "", "The player's state changed before this track could be queued. Please try again.", false)
 		default:
 			// Unexpected readiness failure: log/capture details but return stable
 			// public copy (no raw upstream error text).
@@ -528,7 +531,9 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		case controller.EnqueueRejectedResetInProgress:
 			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
 		case controller.EnqueueRejectedStaleAdmission:
-			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
+			// Stale admission may be an idle lease/teardown, not a connection
+			// change; keep the retry copy neutral about the cause.
+			manager.SendFollowup(ctx, interaction, "", "The player's state changed before this track could be queued. Please try again.", false)
 		default:
 			manager.SendFollowup(ctx, interaction, "", "Couldn't queue that from your favorites. Please try again.", false)
 		}

@@ -40,7 +40,7 @@ func TestFavoritesRejectedAdmissionHasNoQueuedClaim(t *testing.T) {
 		want string
 	}{
 		{"reset in progress", controller.EnqueueRejectedResetInProgress, "resetting"},
-		{"stale readiness", controller.EnqueueRejectedStaleAdmission, "voice connection changed"},
+		{"stale admission", controller.EnqueueRejectedStaleAdmission, "player's state changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTestFixture()
@@ -93,9 +93,9 @@ func TestFavoritesVoiceReadinessErrors(t *testing.T) {
 	}{
 		{"not in voice", controller.ErrUserNotInVoiceChannel, "Join a voice channel first!"},
 		{"reset", controller.ErrVoiceResetInProgress, "resetting"},
-		{"busy", controller.ErrVoiceBusyInOtherChannel, "voice connection changed"},
-		{"transition", controller.ErrVoiceTransitionInProgress, "voice connection changed"},
-		{"lifecycle changed", controller.ErrVoiceLifecycleChanged, "voice connection changed"},
+		{"busy", controller.ErrVoiceBusyInOtherChannel, "player is busy"},
+		{"transition", controller.ErrVoiceTransitionInProgress, "player's state changed"},
+		{"lifecycle changed", controller.ErrVoiceLifecycleChanged, "player's state changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTestFixture()
