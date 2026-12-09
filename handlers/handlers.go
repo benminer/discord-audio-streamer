@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
@@ -191,6 +192,14 @@ type Manager struct {
 	// assert the admission lock is held at the actual write. Nil uses
 	// Database.BlockVideo.
 	blockVideoWrite func(guildID, videoID, title, url string) error
+	// admissionLockObserver, when set (tests), observes admission lock
+	// acquisitions and releases as ("acquire"|"release", guildID). It is
+	// fixture-local and bound into each lock at creation; nil in production.
+	admissionLockObserver func(event, guildID string)
+	// admissionLocksMu guards admissionLocks.
+	admissionLocksMu sync.Mutex
+	// admissionLocks holds this Manager's per-guild admission locks.
+	admissionLocks map[string]*admissionLock
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {
