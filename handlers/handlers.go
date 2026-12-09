@@ -227,10 +227,16 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		})
 	})
 
-	// Always track the last text channel so we can send messages (e.g. radio announcements)
-	if interaction.GuildID != "" && interaction.ChannelID != "" {
-		player := manager.Controller.GetPlayer(interaction.GuildID)
-		player.SetLastTextChannelID(interaction.ChannelID)
+	// Always track the last text channel so we can send messages (e.g. radio
+	// announcements). Skip when persistence is unavailable: startup permits a nil
+	// database, and GetPlayer reads guild settings through it, so initializing
+	// the player here would panic before routing. Database-dependent handlers
+	// return their own "Database is not available" response instead.
+	if interaction.GuildID != "" && interaction.ChannelID != "" &&
+		manager.Controller != nil && manager.Controller.GetDB() != nil {
+		if player := manager.Controller.GetPlayer(interaction.GuildID); player != nil {
+			player.SetLastTextChannelID(interaction.ChannelID)
+		}
 	}
 
 	switch interaction.Data.Name {
