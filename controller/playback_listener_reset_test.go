@@ -233,11 +233,13 @@ func TestLoadListenerStaysSingleAcrossResetAndPreservesBacklog(t *testing.T) {
 
 	oldEpoch := uint64(0)
 	oldVideoID := "old-load"
+	oldLoadResult := &audio.LoadResult{PlaybackEpoch: oldEpoch, LoadRequestID: 1, VideoID: oldVideoID, Title: "stale"}
 	loader.Notifications <- audio.PlaybackNotification{
-		Event:         audio.PlaybackLoading,
+		Event:         audio.PlaybackLoaded,
 		PlaybackEpoch: oldEpoch,
 		LoadRequestID: 1,
 		VideoID:       &oldVideoID,
+		LoadResult:    oldLoadResult,
 	}
 	select {
 	case <-firstDequeued:
@@ -291,19 +293,20 @@ func TestLoadListenerStaysSingleAcrossResetAndPreservesBacklog(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 	}
 
-	// Queue and epoch admission are reset-scoped; model a successful post-reset
-	// join, then release the original listener to discard stale backlog and handle
-	// one fresh-epoch load event.
+	// Re-admit the old request/item in the test fixture so the epoch fence is the
+	// only reason its matching PlaybackLoaded payload cannot attach. Without the
+	// epoch predicate, acceptTaggedLoad would find this request and queue item.
 	p.playbackRecovering.Store(false)
 	p.playbackState.SetCurrent(SongInfo{Title: "after reset", VideoID: "current"})
 	freshItem := &GuildQueueItem{Context: context.Background()}
 	p.Queue.Mutex.Lock()
-	p.Queue.Items = []*GuildQueueItem{freshItem}
+	p.Queue.Items = []*GuildQueueItem{oldItem, freshItem}
 	p.Queue.Mutex.Unlock()
 	p.playbackLoadsMu.Lock()
-	p.playbackLoads = map[uint64]*GuildQueueItem{4: freshItem}
-	p.playbackItemLoads = map[*GuildQueueItem]uint64{freshItem: 4}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: oldItem, 4: freshItem}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{oldItem: 1, freshItem: 4}
 	p.playbackLoadsMu.Unlock()
+	oldItem.LoadResult = nil
 	release()
 
 	for id := uint64(2); id <= 3; id++ {
@@ -315,6 +318,9 @@ func TestLoadListenerStaysSingleAcrossResetAndPreservesBacklog(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("single load listener did not dequeue stale backlog request %d", id)
 		}
+	}
+	if oldItem.LoadResult != nil {
+		t.Fatalf("stale registered PlaybackLoaded result attached after reset: %+v", oldItem.LoadResult)
 	}
 	if got := p.playbackState.Current(); got == nil || got.VideoID != "current" {
 		t.Fatalf("stale pre-reset load notifications changed playback state: %+v", got)
