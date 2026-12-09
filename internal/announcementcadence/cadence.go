@@ -22,7 +22,7 @@ type Counter struct {
 // the caller must check live ownership and generation under its own fence. A
 // preview is provisional and may change if another transition commits first.
 // The first, fourth, seventh, ... committed transitions
-// are selected. A superseded identity cannot be previewed as current.
+// are selected. An identity older than the last commit is rejected.
 func (c *Counter) Preview(id Transition) (selected, valid bool) {
 	if id.Epoch == 0 || id.Sequence == 0 || id.Epoch < c.last.Epoch ||
 		(id.Epoch == c.last.Epoch && id.Sequence < c.last.Sequence) {
