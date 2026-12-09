@@ -161,6 +161,24 @@ func TestFavoritesUnexpectedVoiceErrorIsGeneric(t *testing.T) {
 	}
 }
 
+// TestFavoritesNotInVoiceReplyIsDeterministic asserts the not-in-voice reply is
+// the exact deterministic copy. The ErrUserNotInVoiceChannel branch must pass
+// empty content to SendFollowup; nonempty content routes through Gemini, which
+// would rephrase the reply.
+func TestFavoritesNotInVoiceReplyIsDeterministic(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	withFavorite(f)
+	f.manager.prepareQueueAdmission = func(*controller.GuildPlayer, string) (controller.QueueAdmissionToken, error) {
+		return controller.QueueAdmissionToken{}, controller.ErrUserNotInVoiceChannel
+	}
+
+	payload := runFavoritesQueue(t, f)
+	if !strings.Contains(payload, "\"content\":\"Join a voice channel first! 🎤\"") {
+		t.Fatalf("payload = %q, want the exact deterministic not-in-voice content", payload)
+	}
+}
+
 // TestFavoritesQueueDeferIsPublic asserts the async /favorites song_number route
 // defers publicly (no ephemeral flag), which is what makes every follow-up public.
 func TestFavoritesQueueDeferIsPublic(t *testing.T) {

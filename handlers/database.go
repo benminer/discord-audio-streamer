@@ -473,7 +473,8 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 	if err != nil {
 		switch {
 		case errors.Is(err, controller.ErrUserNotInVoiceChannel):
-			manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", false)
+			// Empty content: skip AI generation so the deterministic copy is sent.
+			manager.SendFollowup(ctx, interaction, "", "Join a voice channel first! 🎤", false)
 		case errors.Is(err, controller.ErrVoiceResetInProgress):
 			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
 		case errors.Is(err, controller.ErrVoiceBusyInOtherChannel):
