@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	log "github.com/sirupsen/logrus"
 
 	"beatbot/config"
+	"beatbot/controller"
 	"beatbot/database"
 	"beatbot/discord"
 	"beatbot/gemini"
@@ -361,6 +363,26 @@ func (manager *Manager) writeBlock(db *database.Database, guildID, videoID, titl
 	return db.BlockVideo(guildID, videoID, title, url)
 }
 
+// voiceReadyFor resolves the requester's voice readiness via the lifecycle API,
+// using the ensureVoiceReady seam when set (tests) and player.EnsureVoiceReady
+// otherwise. PROVISIONAL: tracks the unapproved lifecycle acceptance API.
+func (manager *Manager) voiceReadyFor(player *controller.GuildPlayer, userID string) (controller.VoiceReadinessToken, error) {
+	if manager.ensureVoiceReady != nil {
+		return manager.ensureVoiceReady(player, userID)
+	}
+	return player.EnsureVoiceReady(userID)
+}
+
+// enqueueWithReadiness inserts a token-bound item and reports its acceptance,
+// using the addWithReadiness seam when set (tests) and player.AddWithReadiness
+// otherwise. PROVISIONAL, as above.
+func (manager *Manager) enqueueWithReadiness(ctx context.Context, player *controller.GuildPlayer, token controller.VoiceReadinessToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult {
+	if manager.addWithReadiness != nil {
+		return manager.addWithReadiness(ctx, player, token, video, userID, interactionToken, appID, fallbacks)
+	}
+	return player.AddWithReadiness(ctx, token, video, userID, interactionToken, appID, fallbacks)
+}
+
 // handleQueueFavorite queues a single saved favorite selected by its 1-based
 // index in the user's /favorites list. It re-resolves the current video
 // metadata instead of trusting the stored title/URL, refuses guild-blocked
@@ -424,46 +446,39 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		return
 	}
 
-	// Same voice-channel preconditions as the normal /queue flow.
-	voiceState, err := manager.getMemberVoiceState(&interaction.Member.User.ID, &interaction.GuildID)
-	if err != nil {
-		log.Errorf("Error getting voice state: %v", err)
-		sentryhelper.CaptureException(ctx, err)
-		manager.SendError(interaction, "Error getting voice state: "+err.Error(), true)
-		return
-	}
-
-	if voiceState == nil {
-		manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", true)
-		return
-	}
-
+	// Voice readiness comes from the lifecycle API: EnsureVoiceReady fetches the
+	// user's current voice state and performs the join/move decision, so the
+	// handler does not duplicate GetMemberVoiceState/ShouldJoinVoice. PROVISIONAL:
+	// this tracks the unapproved lifecycle acceptance API.
 	player := manager.getPlayer(interaction.GuildID)
-
-	if player.ShouldJoinVoice(voiceState.ChannelID) {
-		err := player.JoinVoiceChannel(interaction.Member.User.ID)
-		if err != nil {
-			errStr := err.Error()
-			if errStr == "voice state not found" {
-				manager.SendFollowup(ctx, interaction, "", "You gotta join a voice channel first!", true)
-				return
-			}
+	token, err := manager.voiceReadyFor(player, userID)
+	if err != nil {
+		switch {
+		case errors.Is(err, controller.ErrUserNotInVoiceChannel):
+			manager.SendFollowup(ctx, interaction, "user not in voice channel", "Join a voice channel first! 🎤", true)
+		case errors.Is(err, controller.ErrVoiceResetInProgress):
+			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", true)
+		case errors.Is(err, controller.ErrVoiceBusyInOtherChannel),
+			errors.Is(err, controller.ErrVoiceTransitionInProgress),
+			errors.Is(err, controller.ErrVoiceLifecycleChanged):
+			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", true)
+		default:
+			log.Errorf("Error preparing voice readiness: %v", err)
 			sentryhelper.CaptureException(ctx, err)
-			manager.SendError(interaction, "Error joining voice channel: "+errStr, true)
-			return
+			manager.SendError(interaction, "Error getting voice state: "+err.Error(), true)
 		}
+		return
 	}
 
 	// Revalidate and enqueue under the guild admission lock: a concurrent
-	// /neverplay block may have been committed during the voice check/join
-	// above, so re-check the blocklist immediately before enqueue (fail closed
-	// on a read error). Holding the lock across the recheck and the insert means
-	// a block write cannot commit between them; it does not by itself stop an
-	// item blocked after admission from playing later. The scoped lock releases
-	// on panic and all replies stay outside it.
+	// /neverplay block may have been committed during voice preparation above,
+	// so re-check the blocklist immediately before the token-bound insert (fail
+	// closed on a read error). All replies stay outside the lock; acceptance is
+	// reported by the controller and is the sole success criterion.
 	var (
 		admissionBlocked bool
 		admissionErr     error
+		result           controller.EnqueueResult
 	)
 	manager.withGuildAdmissionLock(interaction.GuildID, func() {
 		blocked, lookupErr := manager.lookupBlockedVideoIDs(db, interaction.GuildID)
@@ -475,8 +490,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 			admissionBlocked = true
 			return
 		}
-		// Enqueue while still holding the lock (observable via enqueueTrack).
-		manager.addTrackToQueue(ctx, player, videoResponse, userID, interaction.Token, manager.AppID)
+		result = manager.enqueueWithReadiness(ctx, player, token, videoResponse, userID, interaction.Token, manager.AppID, nil)
 	})
 
 	if admissionErr != nil {
@@ -489,12 +503,20 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("**%s** is blocked from playing.", videoResponse.Title), true)
 		return
 	}
+	if !result.Accepted {
+		switch result.Rejection {
+		case controller.EnqueueRejectedResetInProgress:
+			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", true)
+		case controller.EnqueueRejectedStaleReadiness:
+			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", true)
+		default:
+			manager.SendFollowup(ctx, interaction, "", "Couldn't queue that from your favorites. Please try again.", true)
+		}
+		return
+	}
 
-	// Deterministic confirmation (no AI) so the reply always names the queued song.
-	// Add returns no acceptance result, so this only reports the enqueue attempt;
-	// a planned lifecycle readiness token will confirm acceptance separately (it is
-	// unrelated to the item's streamReady channel, which only signals stream
-	// resolution). addTrackToQueue reuses the existing enqueueTrack seam.
+	// Accepted by the controller at insertion. Deterministic confirmation (no
+	// AI); do not promise persistence, a later Reset may still clear the item.
 	manager.SendFollowup(ctx, interaction, "", fmt.Sprintf("🎵 Queued **%s** from your favorites.", videoResponse.Title), false)
 }
 

@@ -90,8 +90,14 @@ func newTestFixture() *testFixture {
 		youtubeVideoLookup: func(_ context.Context, id string) (youtube.VideoResponse, error) {
 			return youtube.VideoResponse{VideoID: id, Title: "Song 1"}, nil
 		},
-		GetMemberVoiceStateFunc: func(*string, *string) (*discord.VoiceState, error) {
-			return &discord.VoiceState{ChannelID: "vc-1"}, nil
+		// Default: voice is ready; no real connection.
+		ensureVoiceReady: func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
+			return controller.VoiceReadinessToken{}, nil
+		},
+		// Default: the controller accepts the token-bound insert.
+		addWithReadiness: func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+			f.record("enqueue")
+			return controller.EnqueueResult{Accepted: true}
 		},
 		enqueueTrack: func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
 			f.record("enqueue")
@@ -247,14 +253,17 @@ func TestHandleQueueFavorite_Scenarios(t *testing.T) {
 			// after the voice step: an implementation that only checked before
 			// voice would never observe the block and would wrongly enqueue.
 			afterVoice := false
-			f.manager.GetMemberVoiceStateFunc = func(*string, *string) (*discord.VoiceState, error) {
+			f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
 				if tt.blockInVoiceHook {
 					if err := f.db.BlockVideo("test-guild", "v1", "Song 1", "url1"); err != nil {
-						return nil, err
+						return controller.VoiceReadinessToken{}, err
 					}
 				}
 				afterVoice = true
-				return tt.voiceState, nil
+				if tt.voiceState == nil {
+					return controller.VoiceReadinessToken{}, controller.ErrUserNotInVoiceChannel
+				}
+				return controller.VoiceReadinessToken{}, nil
 			}
 			if tt.errorAfterVoice {
 				// Admission read succeeds against the real database; only the
@@ -381,9 +390,10 @@ func TestFavoritesAdmissionLockHeldAcrossRecheckAndEnqueue(t *testing.T) {
 		return f.db.GetBlockedVideoIDs(g)
 	}
 	enqueueHeldLock := false
-	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
+	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 		enqueueHeldLock = f.lockHeld(guildID)
 		f.record("enqueue")
+		return controller.EnqueueResult{Accepted: true}
 	}
 
 	interaction := &Interaction{
@@ -434,8 +444,9 @@ func TestFavoritesAdmissionSingleLockLifetime(t *testing.T) {
 			record(event)
 		}
 	}
-	f.manager.enqueueTrack = func(context.Context, *controller.GuildPlayer, youtube.VideoResponse, string, string, string) {
+	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 		record("enqueue")
+		return controller.EnqueueResult{Accepted: true}
 	}
 
 	span := sentry.StartTransaction(context.Background(), "test")
