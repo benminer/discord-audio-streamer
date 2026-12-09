@@ -363,24 +363,24 @@ func (manager *Manager) writeBlock(db *database.Database, guildID, videoID, titl
 	return db.BlockVideo(guildID, videoID, title, url)
 }
 
-// voiceReadyFor resolves the requester's voice readiness via the lifecycle API,
-// using the ensureVoiceReady seam when set (tests) and player.EnsureVoiceReady
+// resolveQueueAdmission resolves the requester's voice readiness via the lifecycle API,
+// using the prepareQueueAdmission seam when set (tests) and player.PrepareQueueAdmission
 // otherwise. PROVISIONAL: tracks the unapproved lifecycle acceptance API.
-func (manager *Manager) voiceReadyFor(player *controller.GuildPlayer, userID string) (controller.VoiceReadinessToken, error) {
-	if manager.ensureVoiceReady != nil {
-		return manager.ensureVoiceReady(player, userID)
+func (manager *Manager) resolveQueueAdmission(player *controller.GuildPlayer, userID string) (controller.QueueAdmissionToken, error) {
+	if manager.prepareQueueAdmission != nil {
+		return manager.prepareQueueAdmission(player, userID)
 	}
-	return player.EnsureVoiceReady(userID)
+	return player.PrepareQueueAdmission(userID)
 }
 
-// enqueueWithReadiness inserts a token-bound item and reports its acceptance,
-// using the addWithReadiness seam when set (tests) and player.AddWithReadiness
+// enqueueWithAdmission inserts a token-bound item and reports its acceptance,
+// using the addWithAdmission seam when set (tests) and player.AddWithAdmission
 // otherwise. PROVISIONAL, as above.
-func (manager *Manager) enqueueWithReadiness(ctx context.Context, player *controller.GuildPlayer, token controller.VoiceReadinessToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult {
-	if manager.addWithReadiness != nil {
-		return manager.addWithReadiness(ctx, player, token, video, userID, interactionToken, appID, fallbacks)
+func (manager *Manager) enqueueWithAdmission(ctx context.Context, player *controller.GuildPlayer, token controller.QueueAdmissionToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult {
+	if manager.addWithAdmission != nil {
+		return manager.addWithAdmission(ctx, player, token, video, userID, interactionToken, appID, fallbacks)
 	}
-	return player.AddWithReadiness(ctx, token, video, userID, interactionToken, appID, fallbacks)
+	return player.AddWithAdmission(ctx, token, video, userID, interactionToken, appID, fallbacks)
 }
 
 // handleQueueFavorite queues a single saved favorite selected by its 1-based
@@ -455,7 +455,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		return
 	}
 
-	// Voice readiness comes from the lifecycle API: EnsureVoiceReady fetches the
+	// Voice readiness comes from the lifecycle API: PrepareQueueAdmission fetches the
 	// user's current voice state and performs the join/move decision, so the
 	// handler does not duplicate GetMemberVoiceState/ShouldJoinVoice. PROVISIONAL:
 	// this tracks the unapproved lifecycle acceptance API.
@@ -469,7 +469,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", false)
 		return
 	}
-	token, err := manager.voiceReadyFor(player, userID)
+	token, err := manager.resolveQueueAdmission(player, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, controller.ErrUserNotInVoiceChannel):
@@ -510,7 +510,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 			admissionBlocked = true
 			return
 		}
-		result = manager.enqueueWithReadiness(ctx, player, token, videoResponse, userID, interaction.Token, manager.AppID, nil)
+		result = manager.enqueueWithAdmission(ctx, player, token, videoResponse, userID, interaction.Token, manager.AppID, nil)
 	})
 
 	if admissionErr != nil {
@@ -527,7 +527,7 @@ func (manager *Manager) handleQueueFavorite(ctx context.Context, transaction *se
 		switch result.Rejection {
 		case controller.EnqueueRejectedResetInProgress:
 			manager.SendFollowup(ctx, interaction, "", "The player is resetting; please try again in a moment.", false)
-		case controller.EnqueueRejectedStaleReadiness:
+		case controller.EnqueueRejectedStaleAdmission:
 			manager.SendFollowup(ctx, interaction, "", "The voice connection changed before this track could be queued. Please try again.", false)
 		default:
 			manager.SendFollowup(ctx, interaction, "", "Couldn't queue that from your favorites. Please try again.", false)

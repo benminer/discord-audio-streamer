@@ -202,15 +202,15 @@ type Manager struct {
 	// admissionLocks holds this Manager's per-guild admission locks.
 	admissionLocks map[string]*admissionLock
 
-	// ensureVoiceReady resolves the requester's voice readiness for the player.
+	// prepareQueueAdmission resolves the requester's voice readiness for the player.
 	// Tests override it to exercise voice errors without a live connection; nil
-	// calls player.EnsureVoiceReady(userID). PROVISIONAL: this seam tracks the
+	// calls player.PrepareQueueAdmission(userID). PROVISIONAL: this seam tracks the
 	// unapproved lifecycle acceptance API.
-	ensureVoiceReady func(player *controller.GuildPlayer, userID string) (controller.VoiceReadinessToken, error)
-	// addWithReadiness inserts a token-bound item and reports acceptance. Tests
+	prepareQueueAdmission func(player *controller.GuildPlayer, userID string) (controller.QueueAdmissionToken, error)
+	// addWithAdmission inserts a token-bound item and reports acceptance. Tests
 	// override it to exercise accepted/rejected admissions offline; nil calls
-	// player.AddWithReadiness. PROVISIONAL, as above.
-	addWithReadiness func(ctx context.Context, player *controller.GuildPlayer, token controller.VoiceReadinessToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult
+	// player.AddWithAdmission. PROVISIONAL, as above.
+	addWithAdmission func(ctx context.Context, player *controller.GuildPlayer, token controller.QueueAdmissionToken, video youtube.VideoResponse, userID, interactionToken, appID string, fallbacks []youtube.VideoResponse) controller.EnqueueResult
 }
 
 func NewManager(appID string, controller *controller.Controller) *Manager {

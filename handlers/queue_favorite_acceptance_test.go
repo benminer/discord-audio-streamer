@@ -14,7 +14,7 @@ import (
 )
 
 // runFavoritesQueue drives handleQueueFavorite for index 1 and returns the
-// captured followup payload. Tests set the ensureVoiceReady/addWithReadiness
+// captured followup payload. Tests set the prepareQueueAdmission/addWithAdmission
 // seams to shape the lifecycle outcome without a live connection.
 func runFavoritesQueue(t *testing.T, f *testFixture) string {
 	t.Helper()
@@ -40,7 +40,7 @@ func TestFavoritesRejectedAdmissionHasNoQueuedClaim(t *testing.T) {
 		want string
 	}{
 		{"reset in progress", controller.EnqueueRejectedResetInProgress, "resetting"},
-		{"stale readiness", controller.EnqueueRejectedStaleReadiness, "voice connection changed"},
+		{"stale readiness", controller.EnqueueRejectedStaleAdmission, "voice connection changed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTestFixture()
@@ -48,7 +48,7 @@ func TestFavoritesRejectedAdmissionHasNoQueuedClaim(t *testing.T) {
 			withFavorite(f)
 
 			enqueueCalled := false
-			f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+			f.manager.addWithAdmission = func(context.Context, *controller.GuildPlayer, controller.QueueAdmissionToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 				enqueueCalled = true
 				return controller.EnqueueResult{Accepted: false, Rejection: tc.rej}
 			}
@@ -103,12 +103,12 @@ func TestFavoritesVoiceReadinessErrors(t *testing.T) {
 			withFavorite(f)
 
 			enqueueCalled := false
-			f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+			f.manager.addWithAdmission = func(context.Context, *controller.GuildPlayer, controller.QueueAdmissionToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 				enqueueCalled = true
 				return controller.EnqueueResult{Accepted: true}
 			}
-			f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
-				return controller.VoiceReadinessToken{}, tc.err
+			f.manager.prepareQueueAdmission = func(*controller.GuildPlayer, string) (controller.QueueAdmissionToken, error) {
+				return controller.QueueAdmissionToken{}, tc.err
 			}
 
 			payload := runFavoritesQueue(t, f)
@@ -137,11 +137,11 @@ func TestFavoritesUnexpectedVoiceErrorIsGeneric(t *testing.T) {
 	withFavorite(f)
 
 	const diagnostic = "upstream detail: SECRETTOKEN123"
-	f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
-		return controller.VoiceReadinessToken{}, errors.New(diagnostic)
+	f.manager.prepareQueueAdmission = func(*controller.GuildPlayer, string) (controller.QueueAdmissionToken, error) {
+		return controller.QueueAdmissionToken{}, errors.New(diagnostic)
 	}
 	enqueueCalled := false
-	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+	f.manager.addWithAdmission = func(context.Context, *controller.GuildPlayer, controller.QueueAdmissionToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 		enqueueCalled = true
 		return controller.EnqueueResult{Accepted: true}
 	}
@@ -196,12 +196,12 @@ func TestFavoritesNilPlayerReply(t *testing.T) {
 	f.manager.playerLookup = func(string) *controller.GuildPlayer { return nil }
 
 	readinessCalled := false
-	f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
+	f.manager.prepareQueueAdmission = func(*controller.GuildPlayer, string) (controller.QueueAdmissionToken, error) {
 		readinessCalled = true
-		return controller.VoiceReadinessToken{}, nil
+		return controller.QueueAdmissionToken{}, nil
 	}
 	admissionCalled := false
-	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+	f.manager.addWithAdmission = func(context.Context, *controller.GuildPlayer, controller.QueueAdmissionToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
 		admissionCalled = true
 		return controller.EnqueueResult{Accepted: true}
 	}
