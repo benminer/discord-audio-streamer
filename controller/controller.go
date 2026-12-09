@@ -163,6 +163,8 @@ type GuildPlayer struct {
 	queueListenerStop         chan struct{}
 	playbackListenerStop      chan struct{} // test teardown; production lifetime follows the owning GuildPlayer
 	playbackListenerDone      chan struct{}
+	loadListenerOnce          sync.Once
+	loadEventReceived         func(audio.PlaybackNotification) // test seam after dequeue and before event acceptance
 	playbackEventReceived     func(audio.PlaybackNotification) // test seam before event acceptance
 	playbackEventProcessed    func(audio.PlaybackNotification) // test seam after event acceptance
 	resetFollowup             func(*GuildQueueItemInteraction, string)
@@ -443,10 +445,6 @@ func (p *GuildPlayer) Reset(ctx context.Context, interaction *GuildQueueItemInte
 	case p.queueListenerStop <- struct{}{}:
 	default:
 	}
-	select {
-	case p.loadListenerStop <- struct{}{}:
-	default:
-	}
 	if p.ttsWatcherStop != nil {
 		close(p.ttsWatcherStop)
 		p.ttsWatcherStop = nil
@@ -482,15 +480,13 @@ func (p *GuildPlayer) Reset(ctx context.Context, interaction *GuildQueueItemInte
 
 	p.LastActivityAt = time.Now()
 
-	// Restart reset-scoped workers. The playback notification listener is
-	// process-lifetime for this GuildPlayer and must remain the sole consumer of
-	// Player.Notifications across reset epochs.
+	// Restart reset-scoped workers. The playback and load notification listeners
+	// are process-lifetime for this GuildPlayer; each remains the sole consumer
+	// of its notification channel across reset epochs.
 	p.idleCheckStop = make(chan struct{})
 	p.queueListenerStop = make(chan struct{})
-	p.loadListenerStop = make(chan struct{})
 	p.startIdleChecker()
 	p.listenForQueueEvents()
-	p.listenForLoadEvents()
 	p.startTTSWatcher()
 
 	// Fire the user-facing Discord followup outside any lock.
@@ -1179,6 +1175,10 @@ func (p *GuildPlayer) sendLoadFollowup(req *discord.FollowUpRequest) {
 }
 
 func (p *GuildPlayer) listenForLoadEvents() {
+	p.loadListenerOnce.Do(p.startLoadEventListener)
+}
+
+func (p *GuildPlayer) startLoadEventListener() {
 	log.Tracef("listening for load events")
 	stop := p.loadListenerStop
 	done := p.loadListenerDone
@@ -1191,6 +1191,9 @@ func (p *GuildPlayer) listenForLoadEvents() {
 			case event, ok := <-p.Loader.Notifications:
 				if !ok {
 					return
+				}
+				if p.loadEventReceived != nil {
+					p.loadEventReceived(event)
 				}
 				var retryTask func()
 				var followupReq *discord.FollowUpRequest
