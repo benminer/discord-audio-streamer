@@ -267,9 +267,8 @@ func TestLoadListenerStaysSingleAcrossResetAndPreservesBacklog(t *testing.T) {
 	oldEpochCtx, cancelOldEpoch := p.contextForPlaybackEpoch(context.Background())
 	defer cancelOldEpoch()
 	for i := 0; i < 2; i++ {
-		oldIdle, oldQueue := p.idleCheckStop, p.queueListenerStop
+		oldQueue := p.queueListenerStop
 		p.Reset(context.Background(), &GuildQueueItemInteraction{})
-		close(oldIdle)
 		close(oldQueue)
 		// The listener start API is intentionally idempotent across reset.
 		p.listenForLoadEvents()
