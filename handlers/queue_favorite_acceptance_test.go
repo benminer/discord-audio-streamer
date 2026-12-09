@@ -128,6 +128,39 @@ func TestFavoritesVoiceReadinessErrors(t *testing.T) {
 	}
 }
 
+// TestFavoritesUnexpectedVoiceErrorIsGeneric asserts an unexpected readiness
+// error returns the stable generic public copy with no raw diagnostic, and does
+// not enqueue. Guards the default branch mutants that would leak err.Error().
+func TestFavoritesUnexpectedVoiceErrorIsGeneric(t *testing.T) {
+	f := newTestFixture()
+	defer f.db.Close()
+	withFavorite(f)
+
+	const diagnostic = "upstream detail: SECRETTOKEN123"
+	f.manager.ensureVoiceReady = func(*controller.GuildPlayer, string) (controller.VoiceReadinessToken, error) {
+		return controller.VoiceReadinessToken{}, errors.New(diagnostic)
+	}
+	enqueueCalled := false
+	f.manager.addWithReadiness = func(context.Context, *controller.GuildPlayer, controller.VoiceReadinessToken, youtube.VideoResponse, string, string, string, []youtube.VideoResponse) controller.EnqueueResult {
+		enqueueCalled = true
+		return controller.EnqueueResult{Accepted: true}
+	}
+
+	payload := runFavoritesQueue(t, f)
+	if !strings.Contains(payload, "Couldn't prepare the voice connection right now") {
+		t.Fatalf("payload = %q, want the generic readiness-failure copy", payload)
+	}
+	if strings.Contains(payload, diagnostic) || strings.Contains(payload, "SECRETTOKEN123") || strings.Contains(payload, "upstream detail") {
+		t.Fatalf("unexpected readiness error leaked a diagnostic into the reply: %q", payload)
+	}
+	if enqueueCalled {
+		t.Fatal("admission ran on an unexpected readiness error")
+	}
+	if strings.Contains(payload, "\"flags\":64") {
+		t.Fatalf("reply sent ephemeral; the public defer makes this flow public: %q", payload)
+	}
+}
+
 // TestFavoritesQueueDeferIsPublic asserts the async /favorites song_number route
 // defers publicly (no ephemeral flag), which is what makes every follow-up public.
 func TestFavoritesQueueDeferIsPublic(t *testing.T) {
