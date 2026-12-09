@@ -26,6 +26,7 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 		queueListenerStop:    make(chan struct{}),
 		playbackListenerStop: make(chan struct{}),
 		loadListenerStop:     make(chan struct{}),
+		loadListenerDone:     make(chan struct{}),
 		playerCtx:            playerCtx,
 		playerCancel:         playerCancel,
 		SongHistory:          NewSongHistory(4),
@@ -52,8 +53,12 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 	p.playbackEventProcessed = func(event audio.PlaybackNotification) { processed <- event }
 	p.listenForPlaybackEvents()
 	p.listenForPlaybackEvents()
+	p.listenForLoadEvents()
+	p.listenForLoadEvents()
 	listenerDone := p.playbackListenerDone
 	listenerStop := p.playbackListenerStop
+	loadListenerDone := p.loadListenerDone
+	loadListenerStop := p.loadListenerStop
 	defer func() {
 		release()
 		if p.playerCancel != nil {
@@ -61,7 +66,7 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 		}
 		close(p.idleCheckStop)
 		close(p.queueListenerStop)
-		close(p.loadListenerStop)
+		close(loadListenerStop)
 		if p.ttsWatcherStop != nil {
 			close(p.ttsWatcherStop)
 		}
@@ -70,6 +75,11 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 		case <-listenerDone:
 		case <-time.After(time.Second):
 			t.Error("process-lifetime playback listener did not stop during test teardown")
+		}
+		select {
+		case <-loadListenerDone:
+		case <-time.After(time.Second):
+			t.Error("process-lifetime load listener did not stop during test teardown")
 		}
 	}()
 
@@ -91,14 +101,14 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 	defer cancelOldEpoch()
 
 	for i := 0; i < 2; i++ {
-		oldIdle, oldQueue, oldLoad := p.idleCheckStop, p.queueListenerStop, p.loadListenerStop
+		oldIdle, oldQueue := p.idleCheckStop, p.queueListenerStop
 		p.Reset(context.Background(), &GuildQueueItemInteraction{})
 		// Reset-scoped workers are outside this slice. Ensure each old worker
 		// exits even if its best-effort nonblocking stop send raced startup.
 		close(oldIdle)
 		close(oldQueue)
-		close(oldLoad)
 	}
+	p.listenForLoadEvents()
 
 	if got := p.playbackEpoch.Load(); got != 2 {
 		t.Fatalf("playback epoch after two resets = %d, want 2", got)
@@ -157,5 +167,192 @@ func TestPlaybackListenerStaysSingleAcrossResetAndDropsDequeuedOldEpoch(t *testi
 	}
 	if got := p.playbackState.Current(); got != nil {
 		t.Fatalf("fresh current-epoch PlaybackStopped was not applied: %+v", got)
+	}
+}
+
+func TestLoadListenerStaysSingleAcrossResetAndPreservesBacklog(t *testing.T) {
+	loader := &audio.Loader{Notifications: make(chan audio.PlaybackNotification, 2)}
+	playerCtx, playerCancel := context.WithCancel(context.Background())
+	oldItem := &GuildQueueItem{Context: context.Background()}
+	p := &GuildPlayer{
+		GuildID:           "load-listener-reset-test",
+		Loader:            loader,
+		Queue:             &GuildQueue{Items: []*GuildQueueItem{oldItem}, notifications: make(chan QueueEvent, 8)},
+		playbackState:     newPlaybackState(),
+		idleCheckStop:     make(chan struct{}),
+		queueListenerStop: make(chan struct{}),
+		loadListenerStop:  make(chan struct{}),
+		loadListenerDone:  make(chan struct{}),
+		playerCtx:         playerCtx,
+		playerCancel:      playerCancel,
+		SongHistory:       NewSongHistory(4),
+		resetFollowup:     func(*GuildQueueItemInteraction, string) {},
+	}
+	p.playbackLoads = map[uint64]*GuildQueueItem{1: oldItem}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{oldItem: 1}
+
+	firstDequeued := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	dequeued := make(chan audio.PlaybackNotification, 8)
+	var firstOnce sync.Once
+	p.loadEventReceived = func(event audio.PlaybackNotification) {
+		dequeued <- event
+		if event.LoadRequestID == 1 && event.PlaybackEpoch == 0 {
+			firstOnce.Do(func() {
+				close(firstDequeued)
+				<-releaseFirst
+			})
+		}
+	}
+	p.listenForLoadEvents()
+	p.listenForLoadEvents()
+	listenerDone := p.loadListenerDone
+	listenerStop := p.loadListenerStop
+
+	var releaseOnce, stopOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	stop := func() { stopOnce.Do(func() { close(listenerStop) }) }
+	defer func() {
+		// Reset-scoped workers may be in their select when the stop send races;
+		// close the captured channels as a final teardown signal.
+		playerCancel()
+		p.playerCancel()
+		release()
+		close(p.idleCheckStop)
+		close(p.queueListenerStop)
+		stop()
+		select {
+		case <-listenerDone:
+		case <-time.After(time.Second):
+			t.Error("process-lifetime load listener did not stop during test teardown")
+		}
+		if p.ttsWatcherStop != nil {
+			close(p.ttsWatcherStop)
+		}
+	}()
+
+	oldEpoch := uint64(0)
+	oldVideoID := "old-load"
+	loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoading,
+		PlaybackEpoch: oldEpoch,
+		LoadRequestID: 1,
+		VideoID:       &oldVideoID,
+	}
+	select {
+	case <-firstDequeued:
+	case <-time.After(time.Second):
+		t.Fatal("load listener did not dequeue and pause on the first old-epoch event")
+	}
+	if got := <-dequeued; got.LoadRequestID != 1 {
+		t.Fatalf("first dequeued request = %d, want 1", got.LoadRequestID)
+	}
+
+	for id := uint64(2); id <= 3; id++ {
+		videoID := "old-backlog"
+		loader.Notifications <- audio.PlaybackNotification{
+			Event:         audio.PlaybackLoading,
+			PlaybackEpoch: oldEpoch,
+			LoadRequestID: id,
+			VideoID:       &videoID,
+		}
+	}
+	if got, want := len(loader.Notifications), cap(loader.Notifications); got != want {
+		t.Fatalf("loader backlog length = %d, want full buffer %d", got, want)
+	}
+
+	oldEpochCtx, cancelOldEpoch := p.contextForPlaybackEpoch(context.Background())
+	defer cancelOldEpoch()
+	for i := 0; i < 2; i++ {
+		oldIdle, oldQueue := p.idleCheckStop, p.queueListenerStop
+		p.Reset(context.Background(), &GuildQueueItemInteraction{})
+		close(oldIdle)
+		close(oldQueue)
+		// The listener start API is intentionally idempotent across reset.
+		p.listenForLoadEvents()
+	}
+	if got := p.playbackEpoch.Load(); got != 2 {
+		t.Fatalf("playback epoch after two resets = %d, want 2", got)
+	}
+	if p.loadListenerDone != listenerDone || p.loadListenerStop != listenerStop {
+		t.Fatal("Reset replaced the process-lifetime load listener or its teardown channel")
+	}
+	select {
+	case <-oldEpochCtx.Done():
+	default:
+		t.Fatal("Reset did not cancel the old load epoch context")
+	}
+	if got, want := len(loader.Notifications), cap(loader.Notifications); got != want {
+		t.Fatalf("Reset or listener restart drained backlog while the sole consumer was paused: len=%d, want %d", got, want)
+	}
+	select {
+	case extra := <-dequeued:
+		t.Fatalf("another load consumer dequeued request %d while the first was paused", extra.LoadRequestID)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Queue and epoch admission are reset-scoped; model a successful post-reset
+	// join, then release the original listener to discard stale backlog and handle
+	// one fresh-epoch load event.
+	p.playbackRecovering.Store(false)
+	p.playbackState.SetCurrent(SongInfo{Title: "after reset", VideoID: "current"})
+	freshItem := &GuildQueueItem{Context: context.Background()}
+	p.Queue.Mutex.Lock()
+	p.Queue.Items = []*GuildQueueItem{freshItem}
+	p.Queue.Mutex.Unlock()
+	p.playbackLoadsMu.Lock()
+	p.playbackLoads = map[uint64]*GuildQueueItem{4: freshItem}
+	p.playbackItemLoads = map[*GuildQueueItem]uint64{freshItem: 4}
+	p.playbackLoadsMu.Unlock()
+	release()
+
+	for id := uint64(2); id <= 3; id++ {
+		select {
+		case got := <-dequeued:
+			if got.LoadRequestID != id {
+				t.Fatalf("stale backlog dequeue request = %d, want %d", got.LoadRequestID, id)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("single load listener did not dequeue stale backlog request %d", id)
+		}
+	}
+	if got := p.playbackState.Current(); got == nil || got.VideoID != "current" {
+		t.Fatalf("stale pre-reset load notifications changed playback state: %+v", got)
+	}
+
+	loadResult := &audio.LoadResult{PlaybackEpoch: 2, LoadRequestID: 4, VideoID: "fresh-load", Title: "fresh"}
+	freshVideoID := "fresh-load"
+	loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoaded,
+		PlaybackEpoch: 2,
+		LoadRequestID: 4,
+		VideoID:       &freshVideoID,
+		LoadResult:    loadResult,
+	}
+	// The next notification's dequeue is an ordered barrier: the preceding
+	// PlaybackLoaded event has completed acceptance before this hook can run.
+	loader.Notifications <- audio.PlaybackNotification{
+		Event:         audio.PlaybackLoading,
+		PlaybackEpoch: 2,
+		LoadRequestID: 999,
+	}
+	select {
+	case got := <-dequeued:
+		if got.LoadRequestID != 4 || got.Event != audio.PlaybackLoaded {
+			t.Fatalf("fresh loaded event dequeue = request %d event %s, want request 4 PlaybackLoaded", got.LoadRequestID, got.Event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("single load listener did not dequeue the fresh-epoch event")
+	}
+	select {
+	case got := <-dequeued:
+		if got.LoadRequestID != 999 {
+			t.Fatalf("ordered load-event barrier request = %d, want sentinel 999", got.LoadRequestID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("load listener did not reach the post-load ordering barrier")
+	}
+	if freshItem.LoadResult != loadResult {
+		t.Fatalf("fresh-epoch load result was not applied: got %+v, want %+v", freshItem.LoadResult, loadResult)
 	}
 }
