@@ -39,20 +39,24 @@ type admissionLock struct {
 
 func (l *admissionLock) Lock() {
 	l.mu.Lock()
+	// Until Lock returns, this call owns the unlock: a panic or runtime.Goexit
+	// in the acquire observer must not strand the mutex. The completion flag is
+	// set only on a normal return, so the deferred unlock runs on either path.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			l.mu.Unlock()
+		}
+	}()
 	if l.observer != nil {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					l.mu.Unlock()
-					panic(r)
-				}
-			}()
-			l.observer("acquire", l.guildID)
-		}()
+		l.observer("acquire", l.guildID)
 	}
+	handedOff = true
 }
 
 func (l *admissionLock) Unlock() {
+	// The raw unlock is deferred before the release observer, so a panic or
+	// runtime.Goexit in the observer still releases the mutex.
 	defer l.mu.Unlock()
 	if l.observer != nil {
 		l.observer("release", l.guildID)

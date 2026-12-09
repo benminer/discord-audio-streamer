@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -551,11 +552,14 @@ func TestAdmissionLockNotStrandedByAcquireObserverPanic(t *testing.T) {
 		}
 	}
 
+	var recovered any
 	func() {
-		defer func() { _ = recover() }()
+		defer func() { recovered = recover() }()
 		f.manager.withGuildAdmissionLock(guildID, func() {})
 	}()
-
+	if got, ok := recovered.(string); !ok || got != "acquire observer panic" {
+		t.Fatalf("recovered = %v, want the injected acquire panic", recovered)
+	}
 	if f.lockHeld(guildID) {
 		t.Fatal("mutex stranded by an acquire observer panic")
 	}
@@ -574,12 +578,44 @@ func TestAdmissionLockNotStrandedByReleaseObserverPanic(t *testing.T) {
 		}
 	}
 
+	var recovered any
 	func() {
-		defer func() { _ = recover() }()
+		defer func() { recovered = recover() }()
 		f.manager.withGuildAdmissionLock(guildID, func() {})
 	}()
-
+	if got, ok := recovered.(string); !ok || got != "release observer panic" {
+		t.Fatalf("recovered = %v, want the injected release panic", recovered)
+	}
 	if f.lockHeld(guildID) {
 		t.Fatal("mutex stranded by a release observer panic")
+	}
+}
+
+// TestAdmissionLockNotStrandedByAcquireObserverGoexit asserts a runtime.Goexit
+// in the acquire observer still releases the mutex. The Goexit runs in its own
+// goroutine so it does not abort the test goroutine.
+func TestAdmissionLockNotStrandedByAcquireObserverGoexit(t *testing.T) {
+	const guildID = "observer-acquire-goexit-guild"
+	f := newTestFixture()
+	defer f.db.Close()
+	f.manager.admissionLockObserver = func(event, g string) {
+		if event == "acquire" {
+			runtime.Goexit()
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.manager.withGuildAdmissionLock(guildID, func() {})
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Goexit goroutine did not finish")
+	}
+
+	if f.lockHeld(guildID) {
+		t.Fatal("mutex stranded by an acquire observer runtime.Goexit")
 	}
 }
