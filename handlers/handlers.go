@@ -437,7 +437,7 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// for commands that do not use the player at all (/ping, /tone), so a cold
 	// guild interaction never pays the GetPlayer database cost.
 	if interaction.GuildID != "" && interaction.ChannelID != "" &&
-		interactionNeedsPlayer(interaction) && manager.getDB() != nil {
+		interactionNeedsPlayer(interaction) && !manager.databaseUnavailable() {
 		if player := manager.getPlayer(interaction.GuildID); player != nil {
 			player.SetLastTextChannelID(interaction.ChannelID)
 		}

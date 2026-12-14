@@ -123,12 +123,16 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 	}
 
 	firstEntered := make(chan struct{})
-	release := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	defer release() // unconditional cleanup so an early failure cannot hang workers
+
 	var calls int32
 	manager.writeGuildVolume = func(d *database.Database, guildID string, volume int) error {
 		if atomic.AddInt32(&calls, 1) == 1 {
 			close(firstEntered)
-			<-release
+			<-releaseCh
 		}
 		return d.SetGuildSetting(guildID, "volume", strconv.Itoa(volume))
 	}
@@ -144,7 +148,11 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 
 	done1 := make(chan struct{})
 	go func() { run("20"); close(done1) }()
-	<-firstEntered // first holds the lock, blocked inside its write
+	select {
+	case <-firstEntered: // first holds the lock, blocked inside its write
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first /volume never reached its write")
+	}
 
 	done2 := make(chan struct{})
 	go func() { run("80"); close(done2) }()
@@ -154,9 +162,14 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	close(release)
-	<-done1
-	<-done2
+	release()
+	for _, done := range []chan struct{}{done1, done2} {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("a /volume worker did not finish after release")
+		}
+	}
 
 	stored, err := db.GetGuildSetting("g", "volume")
 	if err != nil {
@@ -167,29 +180,44 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 	}
 }
 
-// TestHandleVolumeDefersBeforePlayerResolution asserts a guild-shaped /volume
-// interaction returns a deferred Type 5 acknowledgement and then persists in the
-// worker, using the db/player seams (no real controller).
-func TestHandleVolumeDefersBeforePlayerResolution(t *testing.T) {
+// TestHandleVolumeDefersBeforeSharedInit asserts a guild-shaped /volume returns
+// the deferred Type 5 acknowledgement without running the shared player
+// resolution (which would block on a cold GetPlayer). The player lookup blocks,
+// so if /volume were routed through the shared init the acknowledgement could
+// not arrive; the worker is released afterwards.
+func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
 	db := withMemoryDB(t)
-	player := &controller.GuildPlayer{Player: &audio.Player{}}
+	block := make(chan struct{})
 	manager := &Manager{
-		dbLookup:       func() *database.Database { return db },
-		playerLookup:   func(string) *controller.GuildPlayer { return player },
+		dbLookup: func() *database.Database { return db },
+		playerLookup: func(string) *controller.GuildPlayer {
+			<-block // block any player resolution: shared init or worker
+			return &controller.GuildPlayer{Player: &audio.Player{}}
+		},
 		followupSender: func(string, []byte) error { return nil },
 	}
 
-	resp := manager.HandleInteraction(&Interaction{
-		Type:      2,
-		GuildID:   "g",
-		ChannelID: "c",
-		Member:    MemberData{User: UserData{ID: "u", Username: "t"}},
-		Data:      InteractionData{Name: "volume", Options: []InteractionOption{{Name: "volume", Value: "40"}}},
-	})
-	if resp.Type != 5 {
-		t.Fatalf("response type = %d, want 5 (deferred)", resp.Type)
+	done := make(chan Response, 1)
+	go func() {
+		done <- manager.HandleInteraction(&Interaction{
+			Type:      2,
+			GuildID:   "g",
+			ChannelID: "c",
+			Member:    MemberData{User: UserData{ID: "u", Username: "t"}},
+			Data:      InteractionData{Name: "volume", Options: []InteractionOption{{Name: "volume", Value: "40"}}},
+		})
+	}()
+
+	select {
+	case resp := <-done:
+		if resp.Type != 5 {
+			t.Fatalf("response type = %d, want 5 (deferred)", resp.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleInteraction blocked before the deferred ack: shared init ran before /volume routing")
 	}
 
+	close(block)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if v, _ := db.GetGuildSetting("g", "volume"); v == "40" {

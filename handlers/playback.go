@@ -53,7 +53,8 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 	volume, err := strconv.Atoi(interaction.Data.Options[0].Value)
 	if err != nil {
 		// Preserve the existing invalid-input reply.
-		manager.SendError(interaction, "Invalid volume", true)
+		// Public: the deferred /volume ack is public, so follow-ups are public.
+		manager.SendError(interaction, "Invalid volume", false)
 		return
 	}
 	// Preserve the existing 0..150 range behavior (audio.SetVolume clamps);
@@ -62,7 +63,7 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 
 	db := manager.getDB()
 	if db == nil {
-		manager.SendError(interaction, "Database is not available; the volume setting can't be saved.", true)
+		manager.SendError(interaction, "Database is not available; the volume setting can't be saved.", false)
 		return
 	}
 
@@ -94,13 +95,13 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 	if playerNil {
 		log.Errorf("player initialization failed for guild %s", interaction.GuildID)
 		sentryhelper.CaptureException(ctx, fmt.Errorf("GetPlayer returned nil for guild %s", interaction.GuildID))
-		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", true)
+		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", false)
 		return
 	}
 	if saveErr != nil {
 		log.Errorf("Error saving guild volume: %v", saveErr)
 		sentryhelper.CaptureException(ctx, saveErr)
-		manager.SendError(interaction, "Couldn't save the volume setting. Try again.", true)
+		manager.SendError(interaction, "Couldn't save the volume setting. Try again.", false)
 		return
 	}
 

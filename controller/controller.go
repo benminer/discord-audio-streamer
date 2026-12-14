@@ -475,31 +475,44 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 	if player == nil || player.Player == nil || db == nil {
 		return
 	}
-	// Retry a transient read failure rather than silently caching the default,
-	// which would drop a saved mute (0) back to 100 for the session.
-	var (
-		val string
-		err error
-	)
-	for attempt := 0; attempt < 3; attempt++ {
-		val, err = db.GetGuildSetting(guildID, "volume")
-		if err == nil {
-			break
-		}
-		time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-	}
+	val, err := db.GetGuildSetting(guildID, "volume")
 	if err != nil {
-		log.WithError(err).Warnf("applyGuildVolume: failed to read guild %s volume after retries; keeping default", guildID)
+		// A read error must not silently fall back to the default (which would
+		// drop a saved mute); retry asynchronously until the read succeeds.
+		log.WithError(err).Warnf("applyGuildVolume: read failed for guild %s; retrying", guildID)
+		go retryApplyGuildVolume(player, db, guildID)
 		return
 	}
+	applyGuildVolumeValue(player, val)
+}
+
+// applyGuildVolumeValue applies a stored volume string. An absent setting keeps
+// the default; an invalid value is ignored (both distinct from a read error).
+func applyGuildVolumeValue(player *GuildPlayer, val string) {
 	if val == "" {
 		return
 	}
-	volume, convErr := strconv.Atoi(val)
-	if convErr != nil || volume < 0 || volume > 150 {
+	volume, err := strconv.Atoi(val)
+	if err != nil || volume < 0 || volume > 150 {
 		return
 	}
 	player.Player.SetVolume(volume)
+}
+
+// retryApplyGuildVolume retries a failed volume read a bounded number of times
+// and applies the value once it succeeds, so a transient DB error does not leave
+// a saved mute cached at the default.
+func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string) {
+	for attempt := 0; attempt < 5; attempt++ {
+		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+		val, err := db.GetGuildSetting(guildID, "volume")
+		if err != nil {
+			continue
+		}
+		applyGuildVolumeValue(player, val)
+		return
+	}
+	log.Warnf("applyGuildVolume: giving up reading guild %s volume after retries; volume left at default", guildID)
 }
 
 // WaitForStreamURL blocks until the stream URL is ready or a 30-second timeout
