@@ -502,10 +502,14 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 	release, baseline := player.LockGuildVolume()
 	release()
 
-	val, err := db.GetGuildSetting(guildID, "volume")
+	// Bound the read so it cannot wait indefinitely on the single DB connection.
+	ctx, cancel := context.WithTimeout(context.Background(), volumeReloadDeadline)
+	val, err := db.GetGuildSettingContext(ctx, guildID, "volume")
+	cancel()
 	if err != nil {
-		// Safe state: mute until the saved value can be read, then retry. Do not
-		// silently cache the default, which could be louder than a saved mute.
+		// Safe state: mute until the saved value can be read, then retry within the
+		// deadline. Do not silently cache the default, which could be louder than a
+		// saved mute.
 		player.Player.SetVolume(0)
 		log.WithError(err).Warnf("applyGuildVolume: read failed for guild %s; muting until reload succeeds", guildID)
 		go retryApplyGuildVolume(player, db, guildID, baseline)
@@ -529,36 +533,60 @@ func applyGuildVolumeValue(player *GuildPlayer, val string) {
 	player.Player.SetVolume(volume)
 }
 
-// retryApplyGuildVolume retries a failed volume read a bounded number of times.
-// It has its own lifetime, independent of playback Reset: it does not read the
-// player's playback context (which Reset replaces) so it neither races Reset nor
-// leaves the player permanently muted when the database recovers. Once the read
-// succeeds it applies the value only if no /volume command superseded the reload
-// (the player's revision still equals baseline, checked under the volume lock);
-// on a confirmed missing or invalid setting it restores the default so the
-// temporary safe mute does not persist.
+// volumeReloadDeadline bounds the whole cold-load reload. It is owned by the
+// controller and independent of playback Reset.
+const volumeReloadDeadline = 5 * time.Second
+
+// retryApplyGuildVolume retries a failed volume read until a wall-clock deadline.
+// It has its own lifetime, independent of playback Reset (it never reads the
+// player's playback context, which Reset replaces), so it neither races Reset nor
+// leaves the player permanently muted while the database recovers. The read is
+// context-bounded so it cannot wait indefinitely on the single DB connection, and
+// the value is applied under the player volume lock acquired with the same
+// deadline, so a slow /volume write cannot block the reload indefinitely. The
+// value is applied only if no /volume command superseded the reload (revision
+// still equals baseline); a confirmed missing/invalid setting restores the
+// default. If the deadline elapses the player stays muted until an explicit
+// /volume or a new player.
 func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string, baseline uint64) {
-	for attempt := 0; attempt < 5; attempt++ {
+	deadline := time.Now().Add(volumeReloadDeadline)
+	for attempt := 0; time.Now().Before(deadline); attempt++ {
 		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
 
-		val, err := db.GetGuildSetting(guildID, "volume")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Until(deadline))
+		val, err := db.GetGuildSettingContext(ctx, guildID, "volume")
+		cancel()
 		if err != nil {
 			continue
 		}
-		release, revision := player.LockGuildVolume()
-		if revision == baseline { // no /volume command superseded the reload
-			if volume, ok := parseGuildVolume(val); ok {
-				player.Player.SetVolume(volume)
-			} else {
-				// Missing or invalid: restore the default rather than keeping the
-				// temporary safe mute.
-				player.Player.SetVolume(defaultGuildVolume)
-			}
+		if applyGuildVolumeUnderDeadline(player, val, baseline, deadline) {
+			return
 		}
-		release()
-		return
 	}
-	log.Warnf("applyGuildVolume: giving up reading guild %s volume after retries; volume left muted", guildID)
+	log.Warnf("applyGuildVolume: giving up reading guild %s volume before the deadline; volume left muted until an explicit /volume or a new player", guildID)
+}
+
+// applyGuildVolumeUnderDeadline applies a stored value under the player volume
+// lock, acquiring it with a deadline so a slow /volume write cannot block the
+// reload indefinitely. It returns false if the lock could not be acquired in time.
+func applyGuildVolumeUnderDeadline(player *GuildPlayer, val string, baseline uint64, deadline time.Time) bool {
+	for time.Now().Before(deadline) {
+		if player.volumeMu.TryLock() {
+			if player.volumeRevision == baseline { // no /volume command superseded the reload
+				if volume, ok := parseGuildVolume(val); ok {
+					player.Player.SetVolume(volume)
+				} else {
+					// Missing or invalid: restore the default rather than keeping
+					// the temporary safe mute.
+					player.Player.SetVolume(defaultGuildVolume)
+				}
+			}
+			player.volumeMu.Unlock()
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 // parseGuildVolume parses a stored volume string into a valid 0..150 value.

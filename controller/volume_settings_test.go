@@ -171,7 +171,9 @@ func TestRetryApplyGuildVolumeNoRaceWithPlaybackReset(t *testing.T) {
 	release()
 
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			select {
 			case <-stop:
@@ -186,6 +188,7 @@ func TestRetryApplyGuildVolumeNoRaceWithPlaybackReset(t *testing.T) {
 
 	retryApplyGuildVolume(p, db, "g", baseline)
 	close(stop)
+	<-done // join the context-swap goroutine
 }
 
 // TestRetryApplyGuildVolumeRestoresDefaultOnMissingOrInvalid asserts a

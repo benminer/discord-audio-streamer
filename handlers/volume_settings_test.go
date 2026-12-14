@@ -18,6 +18,15 @@ import (
 	"beatbot/database"
 )
 
+// disableGemini turns Gemini off for the test and restores the previous global
+// value on cleanup, so a worker that reads config cannot leak a changed value.
+func disableGemini(t *testing.T) {
+	t.Helper()
+	prev := config.Config.Gemini.Enabled
+	config.Config.Gemini.Enabled = false
+	t.Cleanup(func() { config.Config.Gemini.Enabled = prev })
+}
+
 func withMemoryDB(t *testing.T) *database.Database {
 	t.Helper()
 	old, had := os.LookupEnv("DB_PATH")
@@ -114,7 +123,7 @@ func TestGuildVolumeLockSerializes(t *testing.T) {
 // with a write barrier and asserts the stored and live volumes end equal (the
 // per-guild lock serializes resolve -> write -> apply).
 func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
-	config.Config.Gemini.Enabled = false // keep the workers' DJ replies fast
+	disableGemini(t) // keep the workers' DJ replies fast
 
 	db := withMemoryDB(t)
 	player := &controller.GuildPlayer{Player: &audio.Player{}}
@@ -189,9 +198,9 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 // so if /volume were routed through the shared init the acknowledgement could
 // not arrive; the worker is released afterwards.
 func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
-	// Keep the worker's DJ reply deterministic and fast (no Gemini/network read
-	// beyond the disabled flag) so it finishes within the test.
-	config.Config.Gemini.Enabled = false
+	// Keep the worker's DJ reply deterministic and fast so it finishes within the
+	// test (restored on cleanup).
+	disableGemini(t)
 
 	db := withMemoryDB(t)
 	block := make(chan struct{})
@@ -215,6 +224,22 @@ func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(block) }) }
 	defer release() // unconditional: never leave the dispatch worker blocked
+
+	// Drain the worker before the DB is closed: this cleanup is registered after
+	// withMemoryDB's Close, so it runs first even when the test fails.
+	t.Cleanup(func() {
+		release()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := sends
+			mu.Unlock()
+			if n > 0 {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 
 	done := make(chan Response, 1)
 	go func() {

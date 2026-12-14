@@ -489,8 +489,14 @@ func (d *Database) RemoveFavoriteByIndex(userID, guildID string, index int) (str
 
 // GetGuildSetting returns the value for a per-guild setting, or "" if not found.
 func (d *Database) GetGuildSetting(guildID, key string) (string, error) {
+	return d.GetGuildSettingContext(context.Background(), guildID, key)
+}
+
+// GetGuildSettingContext is GetGuildSetting with a context, so a caller can bound
+// how long it waits for the (single-connection) pool.
+func (d *Database) GetGuildSettingContext(ctx context.Context, guildID, key string) (string, error) {
 	var value string
-	err := d.db.QueryRow(
+	err := d.db.QueryRowContext(ctx,
 		`SELECT value FROM guild_settings WHERE guild_id = ? AND key = ?`,
 		guildID, key,
 	).Scan(&value)
