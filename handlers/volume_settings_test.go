@@ -63,8 +63,20 @@ func TestSetGuildVolumeReportsError(t *testing.T) {
 	}
 }
 
-// TestHandleVolumeValidationAndDBUnavailable covers the explicit error replies:
-// out-of-range input, and an unavailable database (a zero-value controller).
+// TestNormalizeVolume asserts the preserved 0..150 clamp behavior.
+func TestNormalizeVolume(t *testing.T) {
+	for _, tc := range []struct{ in, want int }{
+		{-5, 0}, {0, 0}, {75, 75}, {150, 150}, {200, 150},
+	} {
+		if got := normalizeVolume(tc.in); got != tc.want {
+			t.Fatalf("normalizeVolume(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestHandleVolumeValidationAndDBUnavailable covers the preserved invalid-input
+// response and the explicit persistence error when the database is unavailable
+// (a zero-value controller).
 func TestHandleVolumeValidationAndDBUnavailable(t *testing.T) {
 	manager := &Manager{Controller: &controller.Controller{}}
 
@@ -75,9 +87,9 @@ func TestHandleVolumeValidationAndDBUnavailable(t *testing.T) {
 		}
 	}
 
-	resp := manager.handleVolume(context.Background(), volumeInteraction("151"))
-	if resp.Type != 4 || !strings.Contains(resp.Data.Content, "between 0 and 150") {
-		t.Fatalf("out-of-range response = %+v, want a range error", resp)
+	resp := manager.handleVolume(context.Background(), volumeInteraction("loud"))
+	if resp.Type != 4 || resp.Data.Content != "Invalid volume" {
+		t.Fatalf("non-numeric response = %+v, want the existing \"Invalid volume\" reply", resp)
 	}
 
 	resp = manager.handleVolume(context.Background(), volumeInteraction("0"))

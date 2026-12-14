@@ -27,15 +27,18 @@ import (
 
 func (manager *Manager) handleVolume(ctx context.Context, interaction *Interaction) Response {
 	volume, err := strconv.Atoi(interaction.Data.Options[0].Value)
-	if err != nil || volume < 0 || volume > 150 {
+	if err != nil {
+		// Preserve the existing invalid-input response.
 		return Response{
 			Type: 4,
 			Data: ResponseData{
-				Content: "Volume must be a number between 0 and 150.",
-				Flags:   64,
+				Content: "Invalid volume",
 			},
 		}
 	}
+	// Preserve the existing 0..150 range behavior (audio.SetVolume clamps);
+	// persist the clamped value so a reload matches what was applied.
+	volume = normalizeVolume(volume)
 
 	// Persistence is required: /volume is a per-guild setting that must survive
 	// restarts, including a volume of zero. Check the database before resolving
@@ -79,6 +82,18 @@ func (manager *Manager) handleVolume(ctx context.Context, interaction *Interacti
 			Content: djResponse + hint,
 		},
 	}
+}
+
+// normalizeVolume clamps a volume to the supported 0..150 range, matching
+// audio.Player.SetVolume, so the applied and persisted values agree.
+func normalizeVolume(volume int) int {
+	if volume < 0 {
+		return 0
+	}
+	if volume > 150 {
+		return 150
+	}
+	return volume
 }
 
 // setGuildVolume persists a guild's volume (including zero) under the existing
