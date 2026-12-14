@@ -517,26 +517,55 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 		go retryApplyGuildVolume(player, db, guildID, baseline, deadline)
 		return
 	}
-	applyGuildVolumeValue(player, val)
+	// Initial load: an absent/invalid setting keeps the player's current value
+	// (its creation default), so restoreDefault is false.
+	if !applyGuildVolumeValueLocked(player, val, baseline, deadline, false) {
+		log.Warnf("applyGuildVolume: could not publish guild %s volume within the budget; keeping default", guildID)
+	}
 }
 
-// applyGuildVolumeValue applies a stored volume string. An absent setting keeps
-// the player's default; an invalid value is ignored (both distinct from a read
-// error). It is used on the initial (non-error) load, where the player still
-// holds its default.
-func applyGuildVolumeValue(player *GuildPlayer, val string) {
-	if val == "" {
-		return
+// applyGuildVolumeValueLocked decodes a stored volume string and, if no /volume
+// command superseded the reload (revision still equals baseline), publishes it
+// under the player volume lock. The value is decoded BEFORE the final deadline
+// check so a slow parse (e.g. a long leading-zero string) cannot slip past it,
+// and the deadline is rechecked while holding the lock immediately before
+// publishing (a linearization check, not an atomic wall-clock store). For an
+// absent/invalid value, restoreDefault publishes the default (the retry, undoing
+// the temporary safe mute); otherwise the player's current value is kept (the
+// initial load). It returns false if the lock could not be acquired or the
+// deadline had passed at the linearization point.
+func applyGuildVolumeValueLocked(player *GuildPlayer, val string, baseline uint64, deadline time.Time, restoreDefault bool) bool {
+	volume, valid := parseGuildVolume(val)
+
+	for time.Now().Before(deadline) {
+		if player.volumeMu.TryLock() {
+			// Linearization check: recheck immediately before publishing.
+			if !time.Now().Before(deadline) {
+				player.volumeMu.Unlock()
+				return false
+			}
+			if player.volumeRevision == baseline { // no /volume command superseded the reload
+				switch {
+				case valid:
+					player.Player.SetVolume(volume)
+				case restoreDefault:
+					// Missing or invalid: restore the default rather than keeping
+					// the temporary safe mute.
+					player.Player.SetVolume(defaultGuildVolume)
+				}
+			}
+			player.volumeMu.Unlock()
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	volume, err := strconv.Atoi(val)
-	if err != nil || volume < 0 || volume > 150 {
-		return
-	}
-	player.Player.SetVolume(volume)
+	return false
 }
 
-// volumeReloadDeadline bounds the whole cold-load reload. It is owned by the
-// controller and independent of playback Reset.
+// volumeReloadDeadline budgets the cold-load reload attempt: our loop, backoff
+// and lock wait. It does not bound an in-progress driver wait (see the scope note
+// on retryApplyGuildVolume). It is owned by the controller and independent of
+// playback Reset.
 const volumeReloadDeadline = 5 * time.Second
 
 // retryApplyGuildVolume retries a failed volume read within a single shared
@@ -551,11 +580,14 @@ const volumeReloadDeadline = 5 * time.Second
 // is applied only if no /volume command superseded the reload (revision still
 // equals baseline); a confirmed missing/invalid setting restores the default.
 //
-// Scope: the modernc SQLite driver's internal busy wait is NOT cancelled by the
-// context, so a single read in progress can block up to the connection's
-// busy_timeout (5s) regardless of the budget; the budget bounds our loop, backoff
-// and lock wait, not an in-progress driver wait. If no read succeeds within the
-// budget the player stays muted until an explicit /volume or a new player.
+// Scope: the modernc SQLite driver's internal wait is not cancelled by the
+// context, and its exclusive WAL/shared-cache locking can wait beyond both the
+// context deadline and the connection's busy_timeout, so a single in-progress
+// read may overrun the budget. The budget bounds our loop, backoff and lock wait,
+// and the final deadline is a linearization check under the volume lock
+// immediately before publishing, not an atomic wall-clock store. If no read
+// succeeds within the budget the player stays muted until an explicit /volume or
+// a new player.
 func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string, baseline uint64, deadline time.Time) {
 	for attempt := 0; time.Now().Before(deadline); attempt++ {
 		backoff := time.Duration(attempt+1) * 50 * time.Millisecond
@@ -575,40 +607,11 @@ func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID s
 		if err != nil {
 			continue
 		}
-		if applyGuildVolumeUnderDeadline(player, val, baseline, deadline) {
+		if applyGuildVolumeValueLocked(player, val, baseline, deadline, true) {
 			return
 		}
 	}
 	log.Warnf("applyGuildVolume: giving up reading guild %s volume before the deadline; volume left muted until an explicit /volume or a new player", guildID)
-}
-
-// applyGuildVolumeUnderDeadline applies a stored value under the player volume
-// lock, acquiring it with a deadline so a slow /volume write cannot block the
-// reload indefinitely. It rechecks the deadline while holding the lock, so an
-// apply cannot occur after expiry. It returns false if the lock could not be
-// acquired or the deadline passed.
-func applyGuildVolumeUnderDeadline(player *GuildPlayer, val string, baseline uint64, deadline time.Time) bool {
-	for time.Now().Before(deadline) {
-		if player.volumeMu.TryLock() {
-			if !time.Now().Before(deadline) {
-				player.volumeMu.Unlock()
-				return false
-			}
-			if player.volumeRevision == baseline { // no /volume command superseded the reload
-				if volume, ok := parseGuildVolume(val); ok {
-					player.Player.SetVolume(volume)
-				} else {
-					// Missing or invalid: restore the default rather than keeping
-					// the temporary safe mute.
-					player.Player.SetVolume(defaultGuildVolume)
-				}
-			}
-			player.volumeMu.Unlock()
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return false
 }
 
 // parseGuildVolume parses a stored volume string into a valid 0..150 value.

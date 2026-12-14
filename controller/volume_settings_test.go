@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,56 @@ func TestRetryApplyGuildVolumeAppliesWhenNotSuperseded(t *testing.T) {
 	if got := p.Player.GetVolume(); got != 0 {
 		t.Fatalf("volume = %d, want 0 (reload applied)", got)
 	}
+}
+
+// TestApplyGuildVolumeValueLockedDeadline covers the linearization check: an
+// expired deadline must not publish, and a live deadline publishes.
+func TestApplyGuildVolumeValueLockedDeadline(t *testing.T) {
+	t.Run("expired does not publish", func(t *testing.T) {
+		p := &GuildPlayer{Player: &audio.Player{}}
+		p.Player.SetVolume(100)
+		release, baseline := p.LockGuildVolume()
+		release()
+
+		// A value with many leading zeros parses slowly; the deadline is past, so
+		// nothing may be published.
+		val := strings.Repeat("0", 2000) + "65"
+		if applyGuildVolumeValueLocked(p, val, baseline, time.Now().Add(-time.Millisecond), false) {
+			t.Fatal("published with an expired deadline")
+		}
+		if got := p.Player.GetVolume(); got != 100 {
+			t.Fatalf("volume = %d, want 100 (expired deadline must not publish)", got)
+		}
+	})
+
+	t.Run("live publishes", func(t *testing.T) {
+		p := &GuildPlayer{Player: &audio.Player{}}
+		p.Player.SetVolume(100)
+		release, baseline := p.LockGuildVolume()
+		release()
+
+		if !applyGuildVolumeValueLocked(p, "65", baseline, time.Now().Add(time.Second), false) {
+			t.Fatal("did not publish within the deadline")
+		}
+		if got := p.Player.GetVolume(); got != 65 {
+			t.Fatalf("volume = %d, want 65", got)
+		}
+	})
+
+	t.Run("superseded does not overwrite", func(t *testing.T) {
+		p := &GuildPlayer{Player: &audio.Player{}}
+		p.Player.SetVolume(80)
+		release, baseline := p.LockGuildVolume()
+		release()
+		p.BumpVolumeRevision() // a newer /volume command
+
+		if !applyGuildVolumeValueLocked(p, "65", baseline, time.Now().Add(time.Second), false) {
+			t.Fatal("expected the deadline check to pass")
+		}
+		if got := p.Player.GetVolume(); got != 80 {
+			t.Fatalf("volume = %d, want 80 (superseded reload must not overwrite)", got)
+		}
+	})
 }
 
 // TestRetryApplyGuildVolumeIndependentOfPlaybackReset asserts the reload is not
