@@ -77,6 +77,19 @@ func TestApplyGuildVolume(t *testing.T) {
 		}
 	})
 
+	t.Run("read error keeps default and is reported", func(t *testing.T) {
+		closed := withMemoryDB(t)
+		if err := closed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		p := &GuildPlayer{Player: &audio.Player{}}
+		p.Player.SetVolume(100)
+		applyGuildVolume(p, closed, "g") // must not panic on a read error
+		if got := p.Player.GetVolume(); got != 100 {
+			t.Fatalf("volume = %d, want 100 (default kept on read error)", got)
+		}
+	})
+
 	t.Run("nil guards", func(t *testing.T) {
 		applyGuildVolume(nil, db, "g")
 		applyGuildVolume(&GuildPlayer{Player: &audio.Player{}}, nil, "g")

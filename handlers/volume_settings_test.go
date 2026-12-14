@@ -4,7 +4,11 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	sentry "github.com/getsentry/sentry-go"
 
 	"beatbot/controller"
 	"beatbot/database"
@@ -74,26 +78,73 @@ func TestNormalizeVolume(t *testing.T) {
 	}
 }
 
+// TestGuildVolumeLockSerializes asserts the per-guild volume lock excludes
+// concurrent holders, so the durable write and live apply for a guild cannot
+// interleave with another /volume.
+func TestGuildVolumeLockSerializes(t *testing.T) {
+	lock := guildVolumeLock("serialize-guild")
+	lock.Lock()
+
+	acquired := make(chan struct{})
+	go func() {
+		l := guildVolumeLock("serialize-guild")
+		l.Lock()
+		close(acquired)
+		l.Unlock()
+	}()
+
+	select {
+	case <-acquired:
+		t.Fatal("guild volume lock was acquired while already held")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	lock.Unlock()
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("guild volume lock was not acquired after release")
+	}
+}
+
 // TestHandleVolumeValidationAndDBUnavailable covers the preserved invalid-input
-// response and the explicit persistence error when the database is unavailable
-// (a zero-value controller).
+// reply and the explicit persistence error when the database is unavailable
+// (a zero-value controller). handleVolume is the deferred worker; calling it
+// directly runs it deterministically.
 func TestHandleVolumeValidationAndDBUnavailable(t *testing.T) {
 	manager := &Manager{Controller: &controller.Controller{}}
+
+	var mu sync.Mutex
+	var sends []string
+	manager.followupSender = func(url string, payload []byte) error {
+		mu.Lock()
+		sends = append(sends, string(payload))
+		mu.Unlock()
+		return nil
+	}
 
 	volumeInteraction := func(value string) *Interaction {
 		return &Interaction{
 			GuildID: "g",
+			Member:  MemberData{User: UserData{ID: "u", Username: "tester"}},
 			Data:    InteractionData{Name: "volume", Options: []InteractionOption{{Name: "volume", Value: value}}},
 		}
 	}
-
-	resp := manager.handleVolume(context.Background(), volumeInteraction("loud"))
-	if resp.Type != 4 || resp.Data.Content != "Invalid volume" {
-		t.Fatalf("non-numeric response = %+v, want the existing \"Invalid volume\" reply", resp)
+	run := func(value string) {
+		span := sentry.StartTransaction(context.Background(), "test")
+		manager.handleVolume(context.Background(), span, volumeInteraction(value))
 	}
 
-	resp = manager.handleVolume(context.Background(), volumeInteraction("0"))
-	if resp.Type != 4 || !strings.Contains(resp.Data.Content, "Database is not available") {
-		t.Fatalf("db-unavailable response = %+v, want a database error", resp)
+	run("loud")
+	run("0")
+
+	mu.Lock()
+	joined := strings.Join(sends, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, "Invalid volume") {
+		t.Fatalf("missing the preserved \"Invalid volume\" reply in %v", sends)
+	}
+	if !strings.Contains(joined, "Database is not available") {
+		t.Fatalf("missing the database-unavailable reply in %v", sends)
 	}
 }

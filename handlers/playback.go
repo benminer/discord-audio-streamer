@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
@@ -25,63 +26,74 @@ import (
 	"gopkg.in/hraban/opus.v2"
 )
 
-func (manager *Manager) handleVolume(ctx context.Context, interaction *Interaction) Response {
+// volumeLocks serializes per-guild volume changes so a concurrent durable write
+// and live apply cannot leave the stored and live values out of sync.
+var volumeLocks sync.Map // guildID -> *sync.Mutex
+
+func guildVolumeLock(guildID string) *sync.Mutex {
+	lock, _ := volumeLocks.LoadOrStore(guildID, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+// handleVolume runs asynchronously (deferred interaction): a durable write can
+// block on SQLite contention past Discord's 3s response window, so the work
+// happens in the deferred worker and replies are sent as follow-ups. Per guild it
+// serializes resolve-player -> durable write -> live apply so the stored and live
+// volumes cannot diverge.
+func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Span, interaction *Interaction) {
+	defer func() {
+		if err := recover(); err != nil {
+			sentryhelper.CaptureException(ctx, fmt.Errorf("panic in handleVolume: %v", err))
+			transaction.Status = sentry.SpanStatusInternalError
+		}
+		transaction.Finish()
+	}()
+
 	volume, err := strconv.Atoi(interaction.Data.Options[0].Value)
 	if err != nil {
-		// Preserve the existing invalid-input response.
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Invalid volume",
-			},
-		}
+		// Preserve the existing invalid-input reply.
+		manager.SendError(interaction, "Invalid volume", true)
+		return
 	}
 	// Preserve the existing 0..150 range behavior (audio.SetVolume clamps);
 	// persist the clamped value so a reload matches what was applied.
 	volume = normalizeVolume(volume)
 
-	// Persistence is required: /volume is a per-guild setting that must survive
-	// restarts, including a volume of zero. Check the database before resolving
-	// the player so an unavailable DB returns a clear error instead of panicking.
 	db := manager.Controller.GetDB()
 	if db == nil {
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Database is not available; the volume setting can't be saved.",
-				Flags:   64,
-			},
-		}
+		manager.SendError(interaction, "Database is not available; the volume setting can't be saved.", true)
+		return
 	}
-	// Persist synchronously (including "0") and report a write failure rather
-	// than claiming success.
+
+	// Serialize per guild, and resolve the player before committing so a nil
+	// player cannot be dereferenced after the setting is already saved.
+	lock := guildVolumeLock(interaction.GuildID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	player := manager.Controller.GetPlayer(interaction.GuildID)
+	if player == nil {
+		log.Errorf("player initialization failed for guild %s", interaction.GuildID)
+		sentryhelper.CaptureException(ctx, fmt.Errorf("GetPlayer returned nil for guild %s", interaction.GuildID))
+		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", true)
+		return
+	}
+
 	if err := setGuildVolume(db, interaction.GuildID, volume); err != nil {
 		log.Errorf("Error saving guild volume: %v", err)
 		sentryhelper.CaptureException(ctx, err)
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Couldn't save the volume setting. Try again.",
-				Flags:   64,
-			},
-		}
+		manager.SendError(interaction, "Couldn't save the volume setting. Try again.", true)
+		return
 	}
-
-	player := manager.Controller.GetPlayer(interaction.GuildID)
 	player.Player.SetVolume(volume)
 
-	// Generate DJ response with a tight deadline so we never blow Discord's 3s interaction limit
+	// Generate the DJ reply with a tight deadline (follow-up, so the 3s
+	// interaction window is already satisfied by the deferred acknowledgement).
 	djCtx, djCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer djCancel()
 	djResponse := helpers.GenerateDJResponse(djCtx, "volume", volume)
 	hint := manager.Hints.ShowIfApplicable(interaction.GuildID)
-
-	return Response{
-		Type: 4,
-		Data: ResponseData{
-			Content: djResponse + hint,
-		},
-	}
+	manager.SendFollowup(ctx, interaction, "", djResponse+hint, false)
 }
 
 // normalizeVolume clamps a volume to the supported 0..150 range, matching

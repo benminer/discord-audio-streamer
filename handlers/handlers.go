@@ -451,7 +451,10 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	case "pause", "stop":
 		return manager.handlePause(ctx, interaction)
 	case "volume":
-		return manager.handleVolume(ctx, interaction)
+		// Deferred: the durable write can outlast Discord's 3s response window.
+		finishTransaction = false // goroutine will finish
+		go manager.handleVolume(ctx, transaction, interaction)
+		return Response{Type: 5}
 	case "resume":
 		return manager.handleResume(ctx, interaction)
 	case "reset":

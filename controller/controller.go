@@ -476,7 +476,13 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 		return
 	}
 	val, err := db.GetGuildSetting(guildID, "volume")
-	if err != nil || val == "" {
+	if err != nil {
+		// Report explicitly rather than silently treating a read failure as an
+		// absent setting (which would drop a saved mute back to the default).
+		log.WithError(err).Warnf("applyGuildVolume: failed to read guild %s volume; keeping default", guildID)
+		return
+	}
+	if val == "" {
 		return
 	}
 	volume, convErr := strconv.Atoi(val)
