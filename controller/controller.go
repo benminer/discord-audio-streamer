@@ -274,6 +274,24 @@ type GuildPlayer struct {
 	// (e.g. voice recovery retries) that don't have a dedicated stop channel.
 	playerCtx    context.Context
 	playerCancel context.CancelFunc
+
+	// volumeMu serializes this player's volume updates (/volume and the cold-load
+	// reload) and volumeRevision fences a late reload against newer commands.
+	volumeMu       sync.Mutex
+	volumeRevision uint64
+}
+
+// LockGuildVolume locks this player's volume update section and returns a release
+// func plus the current revision. Call BumpVolumeRevision under the lock after a
+// successful /volume so a late reload can detect it was superseded.
+func (p *GuildPlayer) LockGuildVolume() (func(), uint64) {
+	p.volumeMu.Lock()
+	return p.volumeMu.Unlock, p.volumeRevision
+}
+
+// BumpVolumeRevision records a successful /volume; call while holding the lock.
+func (p *GuildPlayer) BumpVolumeRevision() {
+	p.volumeRevision++
 }
 
 type GuildQueueItemInteraction struct {
@@ -468,54 +486,38 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 	return session
 }
 
-// Guild volume coordination: the /volume command and the cold-load reload share
-// a per-guild lock and revision so a late reload cannot overwrite a newer
-// command, and the stored and live values stay ordered.
-var guildVolumeStates sync.Map // guildID -> *guildVolumeState
+// defaultGuildVolume is the volume a player starts at and the value a reload
+// restores when the stored setting is confirmed missing or invalid.
+const defaultGuildVolume = 100
 
-type guildVolumeState struct {
-	mu       sync.Mutex
-	revision uint64
-}
-
-// LockGuildVolume locks the per-guild volume update section and returns a release
-// func plus the current revision. Call BumpGuildVolumeRevision under the lock
-// after a successful /volume so a late reload can detect it was superseded.
-func LockGuildVolume(guildID string) (func(), uint64) {
-	v, _ := guildVolumeStates.LoadOrStore(guildID, &guildVolumeState{})
-	s := v.(*guildVolumeState)
-	s.mu.Lock()
-	return s.mu.Unlock, s.revision
-}
-
-// BumpGuildVolumeRevision records a successful /volume; call while holding the
-// lock returned by LockGuildVolume.
-func BumpGuildVolumeRevision(guildID string) {
-	v, _ := guildVolumeStates.LoadOrStore(guildID, &guildVolumeState{})
-	v.(*guildVolumeState).revision++
-}
-
-// applyGuildVolume loads and applies a guild's persisted volume (including 0).
-// It is a no-op when the setting is absent or invalid, or when the player or
-// database is unavailable.
+// applyGuildVolume loads and applies a player's persisted volume (including 0).
+// A read error mutes the player and starts an owned retry so a saved mute is not
+// lost; an absent or invalid setting keeps the player's default.
 func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string) {
 	if player == nil || player.Player == nil || db == nil {
 		return
 	}
+
+	// Capture the observed revision so the retry can detect a newer /volume.
+	release, baseline := player.LockGuildVolume()
+	release()
+
 	val, err := db.GetGuildSetting(guildID, "volume")
 	if err != nil {
 		// Safe state: mute until the saved value can be read, then retry. Do not
 		// silently cache the default, which could be louder than a saved mute.
 		player.Player.SetVolume(0)
 		log.WithError(err).Warnf("applyGuildVolume: read failed for guild %s; muting until reload succeeds", guildID)
-		go retryApplyGuildVolume(player, db, guildID)
+		go retryApplyGuildVolume(player, db, guildID, baseline)
 		return
 	}
 	applyGuildVolumeValue(player, val)
 }
 
 // applyGuildVolumeValue applies a stored volume string. An absent setting keeps
-// the default; an invalid value is ignored (both distinct from a read error).
+// the player's default; an invalid value is ignored (both distinct from a read
+// error). It is used on the initial (non-error) load, where the player still
+// holds its default.
 func applyGuildVolumeValue(player *GuildPlayer, val string) {
 	if val == "" {
 		return
@@ -527,25 +529,53 @@ func applyGuildVolumeValue(player *GuildPlayer, val string) {
 	player.Player.SetVolume(volume)
 }
 
-// retryApplyGuildVolume retries a failed volume read a bounded number of times
-// and applies the value once it succeeds, unless a newer /volume command
-// superseded the reload (the per-guild revision changed), so a late reload can
-// never overwrite a newer command.
-func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string) {
+// retryApplyGuildVolume retries a failed volume read a bounded number of times.
+// Once the read succeeds it applies the value only if no /volume command
+// superseded the reload (the player's revision still equals baseline); on a
+// confirmed missing or invalid setting it restores the default so the temporary
+// safe mute does not persist. It stops when the player's context is cancelled.
+func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string, baseline uint64) {
 	for attempt := 0; attempt < 5; attempt++ {
-		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+		if player.playerCtx != nil {
+			select {
+			case <-player.playerCtx.Done():
+				return
+			case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+			}
+		} else {
+			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+		}
+
 		val, err := db.GetGuildSetting(guildID, "volume")
 		if err != nil {
 			continue
 		}
-		release, revision := LockGuildVolume(guildID)
-		if revision == 0 { // no /volume command superseded the reload
-			applyGuildVolumeValue(player, val)
+		release, revision := player.LockGuildVolume()
+		if revision == baseline { // no /volume command superseded the reload
+			if volume, ok := parseGuildVolume(val); ok {
+				player.Player.SetVolume(volume)
+			} else {
+				// Missing or invalid: restore the default rather than keeping the
+				// temporary safe mute.
+				player.Player.SetVolume(defaultGuildVolume)
+			}
 		}
 		release()
 		return
 	}
 	log.Warnf("applyGuildVolume: giving up reading guild %s volume after retries; volume left muted", guildID)
+}
+
+// parseGuildVolume parses a stored volume string into a valid 0..150 value.
+func parseGuildVolume(val string) (int, bool) {
+	if val == "" {
+		return 0, false
+	}
+	volume, err := strconv.Atoi(val)
+	if err != nil || volume < 0 || volume > 150 {
+		return 0, false
+	}
+	return volume, true
 }
 
 // WaitForStreamURL blocks until the stream URL is ready or a 30-second timeout

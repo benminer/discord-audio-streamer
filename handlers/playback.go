@@ -67,19 +67,21 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 		saveErr   error
 	)
 	func() {
-		release, _ := controller.LockGuildVolume(interaction.GuildID)
-		defer release()
-
+		// Resolve the player before taking its volume lock so a cold GetPlayer
+		// (which may run the reload) cannot invert the lock order.
 		player = manager.getPlayer(interaction.GuildID)
 		if player == nil {
 			playerNil = true
 			return
 		}
+		release, _ := player.LockGuildVolume()
+		defer release()
+
 		saveErr = manager.writeGuildVolumeFor(db, interaction.GuildID, volume)
 		if saveErr == nil {
 			player.Player.SetVolume(volume)
 			// Record the command so a late cold-load reload cannot overwrite it.
-			controller.BumpGuildVolumeRevision(interaction.GuildID)
+			player.BumpVolumeRevision()
 		}
 	}()
 

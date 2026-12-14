@@ -85,11 +85,12 @@ func TestNormalizeVolume(t *testing.T) {
 // concurrent holders, so the durable write and live apply for a guild cannot
 // interleave with another /volume.
 func TestGuildVolumeLockSerializes(t *testing.T) {
-	release, _ := controller.LockGuildVolume("serialize-guild")
+	player := &controller.GuildPlayer{Player: &audio.Player{}}
+	release, _ := player.LockGuildVolume()
 
 	acquired := make(chan struct{})
 	go func() {
-		rel, _ := controller.LockGuildVolume("serialize-guild")
+		rel, _ := player.LockGuildVolume()
 		close(acquired)
 		rel()
 	}()

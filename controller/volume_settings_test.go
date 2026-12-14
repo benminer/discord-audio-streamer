@@ -97,7 +97,7 @@ func TestApplyGuildVolume(t *testing.T) {
 }
 
 // TestRetryApplyGuildVolumeRespectsNewerCommand reproduces the late-reload race:
-// a read that fails, a newer /volume command committing 80, then the reload
+// a read that failed, a newer /volume command committing 80, then the reload
 // reading 0 must not overwrite the newer command.
 func TestRetryApplyGuildVolumeRespectsNewerCommand(t *testing.T) {
 	db := withMemoryDB(t)
@@ -107,11 +107,11 @@ func TestRetryApplyGuildVolumeRespectsNewerCommand(t *testing.T) {
 	p := &GuildPlayer{Player: &audio.Player{}}
 	p.Player.SetVolume(80) // a newer /volume already applied 80
 
-	release, _ := LockGuildVolume("g")
-	BumpGuildVolumeRevision("g")
+	release, baseline := p.LockGuildVolume()
 	release()
+	p.BumpVolumeRevision() // the newer command
 
-	retryApplyGuildVolume(p, db, "g") // reads 0, but was superseded
+	retryApplyGuildVolume(p, db, "g", baseline) // reads 0, but was superseded
 	if got := p.Player.GetVolume(); got != 80 {
 		t.Fatalf("volume = %d, want 80 (a late reload must not overwrite a newer command)", got)
 	}
@@ -127,8 +127,36 @@ func TestRetryApplyGuildVolumeAppliesWhenNotSuperseded(t *testing.T) {
 	p := &GuildPlayer{Player: &audio.Player{}}
 	p.Player.SetVolume(100)
 
-	retryApplyGuildVolume(p, db, "g2")
+	release, baseline := p.LockGuildVolume()
+	release()
+
+	retryApplyGuildVolume(p, db, "g2", baseline)
 	if got := p.Player.GetVolume(); got != 0 {
 		t.Fatalf("volume = %d, want 0 (reload applied)", got)
+	}
+}
+
+// TestRetryApplyGuildVolumeRestoresDefaultOnMissingOrInvalid asserts a
+// successful retry that finds no (or an invalid) setting restores the default
+// instead of permanently keeping the temporary safe mute.
+func TestRetryApplyGuildVolumeRestoresDefaultOnMissingOrInvalid(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("bad", "volume", "999"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, guildID := range []string{"missing-guild", "bad"} {
+		t.Run(guildID, func(t *testing.T) {
+			p := &GuildPlayer{Player: &audio.Player{}}
+			p.Player.SetVolume(0) // temporary safe mute after a read error
+
+			release, baseline := p.LockGuildVolume()
+			release()
+
+			retryApplyGuildVolume(p, db, guildID, baseline)
+			if got := p.Player.GetVolume(); got != 100 {
+				t.Fatalf("volume = %d, want 100 (default restored)", got)
+			}
+		})
 	}
 }
