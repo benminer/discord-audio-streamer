@@ -140,6 +140,19 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
 	defer release() // unconditional cleanup so an early failure cannot hang workers
 
+	var wg sync.WaitGroup
+	// Join every worker before the DB is closed, even on an early failure (this
+	// cleanup runs before withMemoryDB's Close because it is registered later).
+	t.Cleanup(func() {
+		release()
+		joined := make(chan struct{})
+		go func() { wg.Wait(); close(joined) }()
+		select {
+		case <-joined:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
 	var calls int32
 	manager.writeGuildVolume = func(d *database.Database, guildID string, volume int) error {
 		if atomic.AddInt32(&calls, 1) == 1 {
@@ -158,29 +171,30 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 		})
 	}
 
-	done1 := make(chan struct{})
-	go func() { run("20"); close(done1) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); run("20") }()
 	select {
 	case <-firstEntered: // first holds the lock, blocked inside its write
 	case <-time.After(2 * time.Second):
 		t.Fatal("the first /volume never reached its write")
 	}
 
-	done2 := make(chan struct{})
-	go func() { run("80"); close(done2) }()
+	secondDone := make(chan struct{})
+	wg.Add(1)
+	go func() { defer wg.Done(); run("80"); close(secondDone) }()
 	select {
-	case <-done2:
+	case <-secondDone:
 		t.Fatal("the second /volume completed while the per-guild lock was held")
 	case <-time.After(100 * time.Millisecond):
 	}
 
 	release()
-	for _, done := range []chan struct{}{done1, done2} {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("a /volume worker did not finish after release")
-		}
+	joined := make(chan struct{})
+	go func() { wg.Wait(); close(joined) }()
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a /volume worker did not finish after release")
 	}
 
 	stored, err := db.GetGuildSetting("g", "volume")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"beatbot/audio"
 	"beatbot/database"
@@ -112,7 +113,7 @@ func TestRetryApplyGuildVolumeRespectsNewerCommand(t *testing.T) {
 	release()
 	p.BumpVolumeRevision() // the newer command
 
-	retryApplyGuildVolume(p, db, "g", baseline) // reads 0, but was superseded
+	retryApplyGuildVolume(p, db, "g", baseline, time.Now().Add(5*time.Second)) // reads 0, but was superseded
 	if got := p.Player.GetVolume(); got != 80 {
 		t.Fatalf("volume = %d, want 80 (a late reload must not overwrite a newer command)", got)
 	}
@@ -131,7 +132,7 @@ func TestRetryApplyGuildVolumeAppliesWhenNotSuperseded(t *testing.T) {
 	release, baseline := p.LockGuildVolume()
 	release()
 
-	retryApplyGuildVolume(p, db, "g2", baseline)
+	retryApplyGuildVolume(p, db, "g2", baseline, time.Now().Add(5*time.Second))
 	if got := p.Player.GetVolume(); got != 0 {
 		t.Fatalf("volume = %d, want 0 (reload applied)", got)
 	}
@@ -153,7 +154,7 @@ func TestRetryApplyGuildVolumeIndependentOfPlaybackReset(t *testing.T) {
 	release, baseline := p.LockGuildVolume()
 	release()
 
-	retryApplyGuildVolume(p, db, "g", baseline)
+	retryApplyGuildVolume(p, db, "g", baseline, time.Now().Add(5*time.Second))
 	if got := p.Player.GetVolume(); got != 30 {
 		t.Fatalf("volume = %d, want 30 (reload must survive playback Reset)", got)
 	}
@@ -186,7 +187,7 @@ func TestRetryApplyGuildVolumeNoRaceWithPlaybackReset(t *testing.T) {
 		}
 	}()
 
-	retryApplyGuildVolume(p, db, "g", baseline)
+	retryApplyGuildVolume(p, db, "g", baseline, time.Now().Add(5*time.Second))
 	close(stop)
 	<-done // join the context-swap goroutine
 }
@@ -208,7 +209,7 @@ func TestRetryApplyGuildVolumeRestoresDefaultOnMissingOrInvalid(t *testing.T) {
 			release, baseline := p.LockGuildVolume()
 			release()
 
-			retryApplyGuildVolume(p, db, guildID, baseline)
+			retryApplyGuildVolume(p, db, guildID, baseline, time.Now().Add(5*time.Second))
 			if got := p.Player.GetVolume(); got != 100 {
 				t.Fatalf("volume = %d, want 100 (default restored)", got)
 			}
