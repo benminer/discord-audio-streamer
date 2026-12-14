@@ -12,6 +12,7 @@ import (
 
 	"beatbot/audio"
 	"beatbot/config"
+	"beatbot/database"
 	"beatbot/deezer"
 	"beatbot/discord"
 	"beatbot/gemini"
@@ -25,18 +26,45 @@ import (
 )
 
 func (manager *Manager) handleVolume(ctx context.Context, interaction *Interaction) Response {
-	player := manager.Controller.GetPlayer(interaction.GuildID)
-
 	volume, err := strconv.Atoi(interaction.Data.Options[0].Value)
-	if err != nil {
+	if err != nil || volume < 0 || volume > 150 {
 		return Response{
 			Type: 4,
 			Data: ResponseData{
-				Content: "Invalid volume",
+				Content: "Volume must be a number between 0 and 150.",
+				Flags:   64,
 			},
 		}
 	}
 
+	// Persistence is required: /volume is a per-guild setting that must survive
+	// restarts, including a volume of zero. Check the database before resolving
+	// the player so an unavailable DB returns a clear error instead of panicking.
+	db := manager.Controller.GetDB()
+	if db == nil {
+		return Response{
+			Type: 4,
+			Data: ResponseData{
+				Content: "Database is not available; the volume setting can't be saved.",
+				Flags:   64,
+			},
+		}
+	}
+	// Persist synchronously (including "0") and report a write failure rather
+	// than claiming success.
+	if err := setGuildVolume(db, interaction.GuildID, volume); err != nil {
+		log.Errorf("Error saving guild volume: %v", err)
+		sentryhelper.CaptureException(ctx, err)
+		return Response{
+			Type: 4,
+			Data: ResponseData{
+				Content: "Couldn't save the volume setting. Try again.",
+				Flags:   64,
+			},
+		}
+	}
+
+	player := manager.Controller.GetPlayer(interaction.GuildID)
 	player.Player.SetVolume(volume)
 
 	// Generate DJ response with a tight deadline so we never blow Discord's 3s interaction limit
@@ -51,6 +79,13 @@ func (manager *Manager) handleVolume(ctx context.Context, interaction *Interacti
 			Content: djResponse + hint,
 		},
 	}
+}
+
+// setGuildVolume persists a guild's volume (including zero) under the existing
+// key/value guild_settings table. It is synchronous so the caller can report a
+// persistence failure instead of claiming success.
+func setGuildVolume(db *database.Database, guildID string, volume int) error {
+	return db.SetGuildSetting(guildID, "volume", strconv.Itoa(volume))
 }
 
 // todo: need to assure the user is in the voice channel

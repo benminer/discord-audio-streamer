@@ -454,6 +454,10 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 		session.SetAnnounceVoice(defaultVoice)
 	}
 
+	// Load the persisted per-guild volume (including zero). Absent or invalid
+	// values leave the player's default.
+	applyGuildVolume(session, c.db, guildID)
+
 	session.listenForQueueEvents()
 	session.listenForPlaybackEvents()
 	session.listenForLoadEvents()
@@ -462,6 +466,24 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 
 	c.sessions[guildID] = session
 	return session
+}
+
+// applyGuildVolume loads and applies a guild's persisted volume (including 0).
+// It is a no-op when the setting is absent or invalid, or when the player or
+// database is unavailable.
+func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string) {
+	if player == nil || player.Player == nil || db == nil {
+		return
+	}
+	val, err := db.GetGuildSetting(guildID, "volume")
+	if err != nil || val == "" {
+		return
+	}
+	volume, convErr := strconv.Atoi(val)
+	if convErr != nil || volume < 0 || volume > 150 {
+		return
+	}
+	player.Player.SetVolume(volume)
 }
 
 // WaitForStreamURL blocks until the stream URL is ready or a 30-second timeout
