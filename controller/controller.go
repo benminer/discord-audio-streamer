@@ -494,6 +494,10 @@ const defaultGuildVolume = 100
 // seam so tests can force the initial publication-expiry path.
 var applyGuildVolumeValueFn = applyGuildVolumeValueLocked
 
+// applyGuildVolumeRetry runs the cold-load retry; it is a seam so tests can
+// control the background goroutine deterministically.
+var applyGuildVolumeRetry = retryApplyGuildVolume
+
 // applyGuildVolume loads and applies a player's persisted volume (including 0).
 // A read error mutes the player and starts an owned retry so a saved mute is not
 // lost; an absent or invalid setting keeps the player's default.
@@ -527,10 +531,13 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 	if !applyGuildVolumeValueFn(player, val, baseline, deadline, false) {
 		// The read succeeded but publication missed the budget (e.g. lock
 		// contention). Do not leave the creation default live, which could be
-		// louder than a saved mute: mute and retry with a fresh budget.
+		// louder than a saved mute: mute, then start a FRESH retry window to
+		// publish the saved value once the lock is free. This differs from a read
+		// timeout, where the initial read and the retry share one budget; there is
+		// no single total budget across both cases.
 		player.Player.SetVolume(0)
 		log.Warnf("applyGuildVolume: could not publish guild %s volume within the budget; muting and retrying", guildID)
-		go retryApplyGuildVolume(player, db, guildID, baseline, time.Now().Add(volumeReloadDeadline))
+		go applyGuildVolumeRetry(player, db, guildID, baseline, time.Now().Add(volumeReloadDeadline))
 	}
 }
 

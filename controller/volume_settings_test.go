@@ -200,9 +200,21 @@ func TestApplyGuildVolumeInitialExpiryMutes(t *testing.T) {
 	}
 
 	// Force the initial publication to miss the budget.
-	prev := applyGuildVolumeValueFn
+	prevVal := applyGuildVolumeValueFn
 	applyGuildVolumeValueFn = func(*GuildPlayer, string, uint64, time.Time, bool) bool { return false }
-	t.Cleanup(func() { applyGuildVolumeValueFn = prev })
+	t.Cleanup(func() { applyGuildVolumeValueFn = prevVal })
+
+	// Capture the retry instead of running it, so the test is deterministic and
+	// leaves no background goroutine.
+	retried := make(chan struct{}, 1)
+	prevRetry := applyGuildVolumeRetry
+	applyGuildVolumeRetry = func(*GuildPlayer, *database.Database, string, uint64, time.Time) {
+		select {
+		case retried <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { applyGuildVolumeRetry = prevRetry })
 
 	p := &GuildPlayer{Player: &audio.Player{}}
 	p.Player.SetVolume(100) // creation default
@@ -210,10 +222,43 @@ func TestApplyGuildVolumeInitialExpiryMutes(t *testing.T) {
 	applyGuildVolume(p, db, "g")
 
 	// The read succeeded but publication missed the budget: the player must be
-	// muted, not left at the louder creation default. (The retry sleeps first, so
-	// the mute is observable here.)
+	// muted, not left at the louder creation default.
 	if got := p.Player.GetVolume(); got != 0 {
 		t.Fatalf("volume = %d, want 0 (safe mute on initial publication expiry)", got)
+	}
+	select {
+	case <-retried:
+	case <-time.After(time.Second):
+		t.Fatal("initial publication expiry did not start a retry")
+	}
+}
+
+// TestRetryApplyGuildVolumeRecoversSavedValue asserts the retry publishes the
+// saved value once the read succeeds, for a saved zero and a positive value.
+func TestRetryApplyGuildVolumeRecoversSavedValue(t *testing.T) {
+	db := withMemoryDB(t)
+	for _, tc := range []struct {
+		name   string
+		stored string
+		want   int
+	}{
+		{"saved zero", "0", 0},
+		{"saved positive", "65", 65},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.SetGuildSetting("g", "volume", tc.stored); err != nil {
+				t.Fatal(err)
+			}
+			p := &GuildPlayer{Player: &audio.Player{}}
+			p.Player.SetVolume(0) // temporary safe mute
+			release, baseline := p.LockGuildVolume()
+			release()
+
+			retryApplyGuildVolume(p, db, "g", baseline, time.Now().Add(time.Second))
+			if got := p.Player.GetVolume(); got != tc.want {
+				t.Fatalf("volume = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
