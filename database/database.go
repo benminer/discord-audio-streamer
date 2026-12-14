@@ -492,23 +492,6 @@ func (d *Database) GetGuildSetting(guildID, key string) (string, error) {
 	return d.GetGuildSettingContext(context.Background(), guildID, key)
 }
 
-// GetGuildSettingContext is GetGuildSetting with a context, so a caller can bound
-// how long it waits for the (single-connection) pool.
-func (d *Database) GetGuildSettingContext(ctx context.Context, guildID, key string) (string, error) {
-	var value string
-	err := d.db.QueryRowContext(ctx,
-		`SELECT value FROM guild_settings WHERE guild_id = ? AND key = ?`,
-		guildID, key,
-	).Scan(&value)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("failed to get guild setting %s/%s: %w", guildID, key, err)
-	}
-	return value, nil
-}
-
 // GetGuildSettingContext is GetGuildSetting with context-based cancellation and
 // deadline, so a contended SQLite read can be abandoned instead of blocking the
 // caller. A canceled/expired context returns the context error.
