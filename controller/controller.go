@@ -490,6 +490,10 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 // restores when the stored setting is confirmed missing or invalid.
 const defaultGuildVolume = 100
 
+// applyGuildVolumeValueFn publishes a decoded volume under the deadline; it is a
+// seam so tests can force the initial publication-expiry path.
+var applyGuildVolumeValueFn = applyGuildVolumeValueLocked
+
 // applyGuildVolume loads and applies a player's persisted volume (including 0).
 // A read error mutes the player and starts an owned retry so a saved mute is not
 // lost; an absent or invalid setting keeps the player's default.
@@ -518,9 +522,15 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 		return
 	}
 	// Initial load: an absent/invalid setting keeps the player's current value
-	// (its creation default), so restoreDefault is false.
-	if !applyGuildVolumeValueLocked(player, val, baseline, deadline, false) {
-		log.Warnf("applyGuildVolume: could not publish guild %s volume within the budget; keeping default", guildID)
+	// (its creation default), so restoreDefault is false. applyGuildVolumeValueFn
+	// is a seam so tests can force the publication-expiry path.
+	if !applyGuildVolumeValueFn(player, val, baseline, deadline, false) {
+		// The read succeeded but publication missed the budget (e.g. lock
+		// contention). Do not leave the creation default live, which could be
+		// louder than a saved mute: mute and retry with a fresh budget.
+		player.Player.SetVolume(0)
+		log.Warnf("applyGuildVolume: could not publish guild %s volume within the budget; muting and retrying", guildID)
+		go retryApplyGuildVolume(player, db, guildID, baseline, time.Now().Add(volumeReloadDeadline))
 	}
 }
 
@@ -565,8 +575,8 @@ func applyGuildVolumeValueLocked(player *GuildPlayer, val string, baseline uint6
 // volumeReloadDeadline budgets the cold-load reload attempt: our loop, backoff
 // and lock wait. It does not bound an in-progress driver wait (see the scope note
 // on retryApplyGuildVolume). It is owned by the controller and independent of
-// playback Reset.
-const volumeReloadDeadline = 5 * time.Second
+// playback Reset. It is a var so tests can shorten it.
+var volumeReloadDeadline = 5 * time.Second
 
 // retryApplyGuildVolume retries a failed volume read within a single shared
 // budget (deadline) that also covered the initial read. It has its own lifetime,
@@ -575,10 +585,11 @@ const volumeReloadDeadline = 5 * time.Second
 // permanently muted while the database recovers. Backoff is clipped to the
 // remaining budget and the value is applied under the player volume lock
 // acquired with the same deadline, with the deadline rechecked while holding the
-// lock (the pre-check and the acquisition are not atomic), so a slow /volume
-// write cannot block the reload and an apply cannot occur after expiry. The value
-// is applied only if no /volume command superseded the reload (revision still
-// equals baseline); a confirmed missing/invalid setting restores the default.
+// lock immediately before publishing: that under-lock check is the decision
+// point, not an atomic wall-clock store, so a slow /volume write cannot block the
+// reload and a publish decision made after expiry does not happen. The value is
+// applied only if no /volume command superseded the reload (revision still equals
+// baseline); a confirmed missing/invalid setting restores the default.
 //
 // Scope: the modernc SQLite driver's internal wait is not cancelled by the
 // context, and its exclusive WAL/shared-cache locking can wait beyond both the

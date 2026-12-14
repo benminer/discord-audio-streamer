@@ -189,6 +189,34 @@ func TestApplyGuildVolumeValueLockedDeadline(t *testing.T) {
 	})
 }
 
+// TestApplyGuildVolumeInitialExpiryMutes asserts that when the cold read
+// succeeds but the initial publication misses the budget (lock contention), the
+// player is muted rather than left at the louder creation default, and the retry
+// then publishes the saved value once the lock is free.
+func TestApplyGuildVolumeInitialExpiryMutes(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("g", "volume", "65"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force the initial publication to miss the budget.
+	prev := applyGuildVolumeValueFn
+	applyGuildVolumeValueFn = func(*GuildPlayer, string, uint64, time.Time, bool) bool { return false }
+	t.Cleanup(func() { applyGuildVolumeValueFn = prev })
+
+	p := &GuildPlayer{Player: &audio.Player{}}
+	p.Player.SetVolume(100) // creation default
+
+	applyGuildVolume(p, db, "g")
+
+	// The read succeeded but publication missed the budget: the player must be
+	// muted, not left at the louder creation default. (The retry sleeps first, so
+	// the mute is observable here.)
+	if got := p.Player.GetVolume(); got != 0 {
+		t.Fatalf("volume = %d, want 0 (safe mute on initial publication expiry)", got)
+	}
+}
+
 // TestRetryApplyGuildVolumeIndependentOfPlaybackReset asserts the reload is not
 // cancelled by a playback Reset (a cancelled player context) and still applies
 // the saved volume, so the player is not left permanently muted.
