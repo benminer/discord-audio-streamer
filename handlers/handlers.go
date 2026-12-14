@@ -267,6 +267,7 @@ var knownPersistentCommands = map[string]bool{
 	"leaderboard": true, "topsongs": true, "lyrics": true, "recommend": true,
 	"request": true, "neverplay": true, "favorite": true, "favorites": true,
 	"unfavorite": true, "announce": true, "voice-demo": true, "voices": true,
+	"tone": true,
 }
 
 // chartsPlayRequested reports whether /charts was invoked in play mode. It is the
@@ -334,6 +335,10 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		interaction.GuildID,
 		interaction.Member.User.ID,
 	)
+
+	// Carry the guild's free-text tone (if any) so Gemini-generated interaction
+	// replies reflect it. Empty when unset; one small lookup per interaction.
+	ctx = gemini.WithTone(ctx, manager.toneFor(interaction.GuildID))
 
 	// For sync responses (Type: 4), finish transaction when handler returns.
 	// For async responses (Type: 5), the goroutine will finish the transaction.
@@ -469,6 +474,8 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		return Response{Type: 5}
 	case "voices":
 		return manager.handleVoices(interaction)
+	case "tone":
+		return manager.handleTone(ctx, interaction)
 	case "charts":
 		finishTransaction = false
 		go manager.handleCharts(ctx, transaction, interaction)

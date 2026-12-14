@@ -269,6 +269,20 @@
     "description": "List available TTS voices for DJ announcements"
   },
   {
+    "name": "tone",
+    "type": 1,
+    "description": "Set a free-text tone for the bot's AI replies in this server",
+    "options": [
+      {
+        "name": "tone",
+        "description": "Tone text, e.g. 'dry and understated'. Omit to view the current tone; leave empty to clear it.",
+        "type": 3,
+        "required": false,
+        "max_length": 200
+      }
+    ]
+  },
+  {
     "name": "charts",
     "type": 1,
     "description": "Show what's trending right now",
