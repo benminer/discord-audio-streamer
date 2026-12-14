@@ -13,6 +13,7 @@ import (
 	sentry "github.com/getsentry/sentry-go"
 
 	"beatbot/audio"
+	"beatbot/config"
 	"beatbot/controller"
 	"beatbot/database"
 )
@@ -113,9 +114,12 @@ func TestGuildVolumeLockSerializes(t *testing.T) {
 // with a write barrier and asserts the stored and live volumes end equal (the
 // per-guild lock serializes resolve -> write -> apply).
 func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
+	config.Config.Gemini.Enabled = false // keep the workers' DJ replies fast
+
 	db := withMemoryDB(t)
 	player := &controller.GuildPlayer{Player: &audio.Player{}}
 	manager := &Manager{
+		Hints:          NewHints(),
 		dbLookup:       func() *database.Database { return db },
 		playerLookup:   func(string) *controller.GuildPlayer { return player },
 		followupSender: func(string, []byte) error { return nil },
@@ -185,15 +189,27 @@ func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
 // so if /volume were routed through the shared init the acknowledgement could
 // not arrive; the worker is released afterwards.
 func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
+	// Keep the worker's DJ reply deterministic and fast (no Gemini/network read
+	// beyond the disabled flag) so it finishes within the test.
+	config.Config.Gemini.Enabled = false
+
 	db := withMemoryDB(t)
 	block := make(chan struct{})
+	var mu sync.Mutex
+	sends := 0
 	manager := &Manager{
+		Hints:    NewHints(),
 		dbLookup: func() *database.Database { return db },
 		playerLookup: func(string) *controller.GuildPlayer {
 			<-block // block any player resolution: shared init or worker
 			return &controller.GuildPlayer{Player: &audio.Player{}}
 		},
-		followupSender: func(string, []byte) error { return nil },
+		followupSender: func(string, []byte) error {
+			mu.Lock()
+			sends++
+			mu.Unlock()
+			return nil
+		},
 	}
 
 	var releaseOnce sync.Once
@@ -221,14 +237,20 @@ func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
 	}
 
 	release()
+	// Wait for the worker to finish (persist AND send its follow-up) so no worker
+	// goroutine outlives the test and reads config concurrently with other tests.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if v, _ := db.GetGuildSetting("g", "volume"); v == "40" {
+		v, _ := db.GetGuildSetting("g", "volume")
+		mu.Lock()
+		n := sends
+		mu.Unlock()
+		if v == "40" && n > 0 {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("the deferred worker did not persist the volume")
+	t.Fatal("the deferred worker did not persist the volume and reply")
 }
 
 // TestHandleVolumeValidationAndDBUnavailable covers the preserved invalid-input

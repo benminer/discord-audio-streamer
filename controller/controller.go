@@ -530,21 +530,16 @@ func applyGuildVolumeValue(player *GuildPlayer, val string) {
 }
 
 // retryApplyGuildVolume retries a failed volume read a bounded number of times.
-// Once the read succeeds it applies the value only if no /volume command
-// superseded the reload (the player's revision still equals baseline); on a
-// confirmed missing or invalid setting it restores the default so the temporary
-// safe mute does not persist. It stops when the player's context is cancelled.
+// It has its own lifetime, independent of playback Reset: it does not read the
+// player's playback context (which Reset replaces) so it neither races Reset nor
+// leaves the player permanently muted when the database recovers. Once the read
+// succeeds it applies the value only if no /volume command superseded the reload
+// (the player's revision still equals baseline, checked under the volume lock);
+// on a confirmed missing or invalid setting it restores the default so the
+// temporary safe mute does not persist.
 func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string, baseline uint64) {
 	for attempt := 0; attempt < 5; attempt++ {
-		if player.playerCtx != nil {
-			select {
-			case <-player.playerCtx.Done():
-				return
-			case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
-			}
-		} else {
-			time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
-		}
+		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
 
 		val, err := db.GetGuildSetting(guildID, "volume")
 		if err != nil {

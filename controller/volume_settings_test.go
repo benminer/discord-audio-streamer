@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"os"
 	"testing"
 
@@ -134,6 +135,57 @@ func TestRetryApplyGuildVolumeAppliesWhenNotSuperseded(t *testing.T) {
 	if got := p.Player.GetVolume(); got != 0 {
 		t.Fatalf("volume = %d, want 0 (reload applied)", got)
 	}
+}
+
+// TestRetryApplyGuildVolumeIndependentOfPlaybackReset asserts the reload is not
+// cancelled by a playback Reset (a cancelled player context) and still applies
+// the saved volume, so the player is not left permanently muted.
+func TestRetryApplyGuildVolumeIndependentOfPlaybackReset(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("g", "volume", "30"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // simulate a playback Reset having cancelled the player context
+	p := &GuildPlayer{Player: &audio.Player{}, playerCtx: ctx}
+	p.Player.SetVolume(0) // temporary safe mute
+
+	release, baseline := p.LockGuildVolume()
+	release()
+
+	retryApplyGuildVolume(p, db, "g", baseline)
+	if got := p.Player.GetVolume(); got != 30 {
+		t.Fatalf("volume = %d, want 30 (reload must survive playback Reset)", got)
+	}
+}
+
+// TestRetryApplyGuildVolumeNoRaceWithPlaybackReset replaces the player context
+// concurrently with the retry; the retry must not read it (validated by -race).
+func TestRetryApplyGuildVolumeNoRaceWithPlaybackReset(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("g", "volume", "30"); err != nil {
+		t.Fatal(err)
+	}
+	p := &GuildPlayer{Player: &audio.Player{}}
+	release, baseline := p.LockGuildVolume()
+	release()
+
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			p.playerCtx = ctx // simulate Reset replacing the context
+			cancel()
+		}
+	}()
+
+	retryApplyGuildVolume(p, db, "g", baseline)
+	close(stop)
 }
 
 // TestRetryApplyGuildVolumeRestoresDefaultOnMissingOrInvalid asserts a
