@@ -201,15 +201,20 @@ func TestToneSkipsPlayerInit(t *testing.T) {
 		Token:     "tok",
 		Data:      InteractionData{Name: "tone", Options: []InteractionOption{{Name: "tone", Value: "cool"}}},
 	})
+
+	// Drain the deferred worker's terminal follow-up BEFORE any fatal assertion,
+	// so the spawned worker's database work completes before t.Cleanup closes the
+	// database. This is DB-work completion, not a goroutine join.
+	payload := f.waitPayload(2 * time.Second)
+
 	if resp.Type != 5 {
 		t.Fatalf("tone ack type = %d, want 5 (deferred)", resp.Type)
 	}
+	if !strings.Contains(payload, "Tone set: cool") {
+		t.Fatalf("follow-up = %q", payload)
+	}
 	if lookups != 0 {
 		t.Fatalf("tone performed %d player lookups, want 0", lookups)
-	}
-	// Join the deferred worker so the database is not closed mid-write.
-	if payload := f.waitPayload(2 * time.Second); !strings.Contains(payload, "Tone set: cool") {
-		t.Fatalf("follow-up = %q", payload)
 	}
 }
 
