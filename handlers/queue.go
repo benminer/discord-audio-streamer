@@ -34,11 +34,15 @@ func (manager *Manager) lookupYouTubeVideo(ctx context.Context, videoID string) 
 	return youtube.GetVideoByID(ctx, videoID)
 }
 
-func (manager *Manager) fetchYouTubeVideoOrRespond(ctx context.Context, interaction *Interaction, videoID string) (youtube.VideoResponse, bool) {
+// fetchYouTubeVideoOrRespond resolves a video by ID and sends the shared lookup
+// failure reply on error. ephemeral is the requested visibility, set explicitly
+// by the caller: /queue keeps true, /favorites passes false to match its public
+// deferred interaction.
+func (manager *Manager) fetchYouTubeVideoOrRespond(ctx context.Context, interaction *Interaction, videoID string, ephemeral bool) (youtube.VideoResponse, bool) {
 	videoResponse, err := manager.lookupYouTubeVideo(ctx, videoID)
 	if err != nil {
 		sentryhelper.CaptureException(ctx, err)
-		manager.SendError(interaction, youtubeVideoLookupFailureMessage(), true)
+		manager.SendError(interaction, youtubeVideoLookupFailureMessage(), ephemeral)
 		return youtube.VideoResponse{}, false
 	}
 	return videoResponse, true
@@ -237,7 +241,7 @@ func (manager *Manager) QueryAndQueue(ctx context.Context, transaction *sentry.S
 
 	// user passed in a youtube url
 	if videoID != "" {
-		videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID)
+		videoResponse, ok := manager.fetchYouTubeVideoOrRespond(ctx, interaction, videoID, true)
 		if !ok {
 			return
 		}

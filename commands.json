@@ -210,7 +210,17 @@
   {
     "name": "favorites",
     "type": 1,
-    "description": "View your saved favorite songs for this server"
+    "description": "View your saved favorite songs for this server, or queue one by number",
+    "options": [
+      {
+        "name": "song_number",
+        "type": 4,
+        "description": "Queue one of your favorites by its number (from /favorites)",
+        "required": false,
+        "min_value": 1,
+        "max_value": 25
+      }
+    ]
   },
   {
     "name": "unfavorite",

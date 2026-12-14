@@ -57,7 +57,7 @@ func TestDirectYouTubeLookupFailureSendsRedactedDiscordResponse(t *testing.T) {
 	}}
 	interaction := &Interaction{Token: "token"}
 
-	if _, ok := manager.fetchYouTubeVideoOrRespond(context.Background(), interaction, "video-id"); ok {
+	if _, ok := manager.fetchYouTubeVideoOrRespond(context.Background(), interaction, "video-id", true); ok {
 		t.Fatal("lookup unexpectedly succeeded")
 	}
 	bodies := capture.snapshot()
