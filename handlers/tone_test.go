@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,8 +91,7 @@ func TestToneForUnsetAndUnknownGuild(t *testing.T) {
 }
 
 // TestPingDoesNotLookUpTone proves the tone resolver is lazy: a command that
-// never generates text performs no tone lookup, so database contention cannot
-// delay the acknowledgement.
+// never generates text performs no tone lookup.
 func TestPingDoesNotLookUpTone(t *testing.T) {
 	calls := 0
 	m := &Manager{
@@ -108,19 +108,61 @@ func TestPingDoesNotLookUpTone(t *testing.T) {
 	}
 }
 
-// TestPingSkipsPlayerInitialization proves a cold guild /ping (guild and channel
-// set) does not initialize the guild player, which reads guild settings and can
-// block on database contention.
-func TestPingSkipsPlayerInitialization(t *testing.T) {
-	calls := 0
-	m := &Manager{
-		Hints: NewHints(),
-		playerLookup: func(string) *controller.GuildPlayer {
-			calls++
-			return nil
-		},
+// openContendedDB creates a file-backed database and holds its write lock from a
+// second connection, representing an occupied SQLite pool. The returned release
+// function is safe to call more than once and is also registered as cleanup.
+func openContendedDB(t *testing.T, name string) (db *database.Database, release func()) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	old := os.Getenv("DB_PATH")
+	if err := os.Setenv("DB_PATH", path); err != nil {
+		t.Fatalf("setenv: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Setenv("DB_PATH", old) })
+
+	db, err := database.New()
+	if err != nil {
+		t.Fatalf("database.New: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("raw open: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	tx, err := raw.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO guild_settings(guild_id, key, value) VALUES('lock','lock','1')`); err != nil {
+		t.Fatalf("acquire write lock: %v", err)
 	}
 
+	var once sync.Once
+	release = func() { once.Do(func() { _ = tx.Rollback() }) }
+	t.Cleanup(release)
+	return db, release
+}
+
+// TestPingSkipsPlayerInitUnderContention is mutation-sensitive: with a non-nil
+// database the pre-dispatch block would call getPlayer unless the
+// interactionNeedsPlayer gate skips /ping, so the counting playerLookup fails the
+// test if the gate is removed. The write lock is held throughout, so a player
+// lookup would also have to wait on the occupied pool.
+func TestPingSkipsPlayerInitUnderContention(t *testing.T) {
+	db, _ := openContendedDB(t, "ping-contention.db")
+
+	lookups := 0
+	m := &Manager{
+		Hints:        NewHints(),
+		dbLookup:     func() *database.Database { return db },
+		playerLookup: func(string) *controller.GuildPlayer { lookups++; return nil },
+	}
+
+	start := time.Now()
 	resp := m.HandleInteraction(&Interaction{
 		Type:      2,
 		GuildID:   "guild-1",
@@ -130,24 +172,110 @@ func TestPingSkipsPlayerInitialization(t *testing.T) {
 	if resp.Type != 4 {
 		t.Fatalf("ping response type = %d, want 4", resp.Type)
 	}
-	if calls != 0 {
-		t.Fatalf("ping initialized the player %d times, want 0", calls)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("ping took %s under an occupied pool, want immediate", elapsed)
+	}
+	if lookups != 0 {
+		t.Fatalf("ping performed %d player lookups, want 0", lookups)
 	}
 }
 
-func TestToneResolverMemoizes(t *testing.T) {
-	calls := 0
-	m := &Manager{toneLookup: func(string) string { calls++; return "dry" }}
+// TestToneSkipsPlayerInit mirrors the ping case for /tone: it must acknowledge
+// without initializing the guild player.
+func TestToneSkipsPlayerInit(t *testing.T) {
+	f := newTestFixture()
+	t.Cleanup(func() { _ = f.db.Close() })
 
-	resolve := m.toneResolver("guild-memo")
-	if got := resolve(context.Background()); got != "dry" {
-		t.Fatalf("resolve() = %q, want dry", got)
+	lookups := 0
+	m := &Manager{
+		Hints:          NewHints(),
+		dbLookup:       func() *database.Database { return f.db },
+		playerLookup:   func(string) *controller.GuildPlayer { lookups++; return nil },
+		followupClient: f.manager.followupClient,
 	}
-	if got := resolve(context.Background()); got != "dry" {
-		t.Fatalf("resolve() second = %q, want dry", got)
+
+	resp := m.HandleInteraction(&Interaction{
+		Type:      2,
+		GuildID:   "guild-1",
+		ChannelID: "chan-1",
+		Token:     "tok",
+		Data:      InteractionData{Name: "tone", Options: []InteractionOption{{Name: "tone", Value: "cool"}}},
+	})
+	if resp.Type != 5 {
+		t.Fatalf("tone ack type = %d, want 5 (deferred)", resp.Type)
 	}
-	if calls != 1 {
-		t.Fatalf("toneLookup calls = %d, want 1 (memoized)", calls)
+	if lookups != 0 {
+		t.Fatalf("tone performed %d player lookups, want 0", lookups)
+	}
+	// Join the deferred worker so the database is not closed mid-write.
+	if payload := f.waitPayload(2 * time.Second); !strings.Contains(payload, "Tone set: cool") {
+		t.Fatalf("follow-up = %q", payload)
+	}
+}
+
+// TestToneDeferredAckSurvivesContention is a deterministic SQLite contention test:
+// a second connection holds the write lock, so the deferred worker blocks inside
+// its write. The test waits (via the toneWriter seam) until the worker has
+// entered the write, asserts the ack was already immediate and no follow-up has
+// arrived, then releases the lock and asserts the confirmed follow-up and the
+// committed value. No retry-then-late-commit is possible.
+func TestToneDeferredAckSurvivesContention(t *testing.T) {
+	db, release := openContendedDB(t, "tone-contention.db")
+
+	payloads := make(chan string, 4)
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	m := &Manager{
+		Hints:    NewHints(),
+		dbLookup: func() *database.Database { return db },
+		toneWriter: func(guildID, value string) error {
+			enteredOnce.Do(func() { close(entered) })
+			return db.SetGuildSetting(guildID, toneSettingKey, value) // blocks on the held write lock
+		},
+		followupClient: &http.Client{Transport: &capturingTransport{payloads: payloads, onSend: func(string) {}}},
+	}
+
+	start := time.Now()
+	resp := m.HandleInteraction(&Interaction{
+		Type:    2,
+		GuildID: "guild-contended",
+		Token:   "tok",
+		Data:    InteractionData{Name: "tone", Options: []InteractionOption{{Name: "tone", Value: "cool"}}},
+	})
+	if resp.Type != 5 {
+		t.Fatalf("ack type = %d, want 5 (deferred)", resp.Type)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("ack took %s under a held write lock, want immediate", elapsed)
+	}
+
+	// The deferred worker must have entered the write and be blocked on the lock.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deferred tone worker never entered the write")
+	}
+
+	// No follow-up can arrive while the write is blocked.
+	select {
+	case payload := <-payloads:
+		t.Fatalf("follow-up arrived before the lock was released: %q", payload)
+	default:
+	}
+
+	release()
+
+	select {
+	case payload := <-payloads:
+		if !strings.Contains(payload, "Tone set: cool") {
+			t.Fatalf("follow-up = %q, want the confirmed set result", payload)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("no confirmed follow-up after the write lock was released")
+	}
+
+	if got, _ := db.GetGuildSetting("guild-contended", "tone"); got != "cool" {
+		t.Fatalf("stored tone = %q, want cool", got)
 	}
 }
 
@@ -164,78 +292,18 @@ func TestToneReadHonorsCancelledContext(t *testing.T) {
 	}
 }
 
-// TestToneDeferredAckSurvivesContention is a real SQLite contention test: a
-// second connection holds the write lock while /tone is dispatched. The
-// acknowledgement must return immediately (it no longer touches the database
-// before responding), and the deferred worker must commit and deliver the
-// confirmed result once the lock is released — no retry-then-late-commit.
-func TestToneDeferredAckSurvivesContention(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tone-contention.db")
-	old := os.Getenv("DB_PATH")
-	if err := os.Setenv("DB_PATH", path); err != nil {
-		t.Fatalf("setenv: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Setenv("DB_PATH", old) })
+func TestToneResolverMemoizes(t *testing.T) {
+	calls := 0
+	m := &Manager{toneLookup: func(string) string { calls++; return "dry" }}
 
-	db, err := database.New()
-	if err != nil {
-		t.Fatalf("database.New: %v", err)
+	resolve := m.toneResolver("guild-memo")
+	if got := resolve(context.Background()); got != "dry" {
+		t.Fatalf("resolve() = %q, want dry", got)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-
-	// Hold the SQLite write lock from a second connection.
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("raw open: %v", err)
+	if got := resolve(context.Background()); got != "dry" {
+		t.Fatalf("resolve() second = %q, want dry", got)
 	}
-	t.Cleanup(func() { _ = raw.Close() })
-	tx, err := raw.Begin()
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO guild_settings(guild_id, key, value) VALUES('lock','lock','1')`); err != nil {
-		t.Fatalf("acquire write lock: %v", err)
-	}
-
-	payloads := make(chan string, 4)
-	m := &Manager{
-		Hints:          NewHints(),
-		dbLookup:       func() *database.Database { return db },
-		followupClient: &http.Client{Transport: &capturingTransport{payloads: payloads, onSend: func(string) {}}},
-	}
-
-	start := time.Now()
-	resp := m.HandleInteraction(&Interaction{
-		Type:    2,
-		GuildID: "guild-contended",
-		Token:   "tok",
-		Data:    InteractionData{Name: "tone", Options: []InteractionOption{{Name: "tone", Value: "cool"}}},
-	})
-	elapsed := time.Since(start)
-	if resp.Type != 5 {
-		t.Fatalf("ack type = %d, want 5 (deferred)", resp.Type)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("ack took %s under a held write lock, want immediate", elapsed)
-	}
-
-	// Release the write lock; the deferred worker's write then commits and the
-	// confirmed follow-up arrives.
-	if err := tx.Rollback(); err != nil {
-		t.Fatalf("release write lock: %v", err)
-	}
-
-	select {
-	case payload := <-payloads:
-		if !strings.Contains(payload, "Tone set: cool") {
-			t.Fatalf("follow-up = %q, want the confirmed set result", payload)
-		}
-	case <-time.After(6 * time.Second):
-		t.Fatal("no confirmed follow-up after the write lock was released")
-	}
-
-	if got, _ := db.GetGuildSetting("guild-contended", "tone"); got != "cool" {
-		t.Fatalf("stored tone = %q, want cool", got)
+	if calls != 1 {
+		t.Fatalf("toneLookup calls = %d, want 1 (memoized)", calls)
 	}
 }

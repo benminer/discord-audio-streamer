@@ -193,6 +193,9 @@ type Manager struct {
 	// whether a command performs a tone lookup without touching a database. Nil
 	// uses the database-backed toneFor.
 	toneLookup func(guildID string) string
+	// toneWriter persists a guild's tone. Tests override it to observe or
+	// serialize the deferred write. Nil uses the database.
+	toneWriter func(guildID, value string) error
 	// blockVideoWrite writes a guild's never-play block. Tests override it to
 	// assert the admission lock is held at the actual write. Nil uses
 	// Database.BlockVideo.
@@ -420,9 +423,8 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// for commands that do not use the player at all (/ping, /tone), so a cold
 	// guild interaction never pays the GetPlayer database cost.
 	if interaction.GuildID != "" && interaction.ChannelID != "" &&
-		interactionNeedsPlayer(interaction) &&
-		manager.Controller != nil && manager.Controller.GetDB() != nil {
-		if player := manager.Controller.GetPlayer(interaction.GuildID); player != nil {
+		interactionNeedsPlayer(interaction) && manager.getDB() != nil {
+		if player := manager.getPlayer(interaction.GuildID); player != nil {
 			player.SetLastTextChannelID(interaction.ChannelID)
 		}
 	}
@@ -540,12 +542,18 @@ func (manager *Manager) getPlayer(guildID string) *controller.GuildPlayer {
 	if manager.playerLookup != nil {
 		return manager.playerLookup(guildID)
 	}
+	if manager.Controller == nil {
+		return nil
+	}
 	return manager.Controller.GetPlayer(guildID)
 }
 
 func (manager *Manager) getDB() *database.Database {
 	if manager.dbLookup != nil {
 		return manager.dbLookup()
+	}
+	if manager.Controller == nil {
+		return nil
 	}
 	return manager.Controller.GetDB()
 }

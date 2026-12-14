@@ -44,6 +44,19 @@ func (manager *Manager) readTone(ctx context.Context, guildID string) (string, e
 	return strings.TrimSpace(tone), nil
 }
 
+// writeTone persists a guild's tone. Tests override the writer; otherwise it uses
+// the database. It returns nil when the database is unavailable.
+func (manager *Manager) writeTone(guildID, value string) error {
+	if manager.toneWriter != nil {
+		return manager.toneWriter(guildID, value)
+	}
+	db := manager.getDB()
+	if db == nil {
+		return nil
+	}
+	return db.SetGuildSetting(guildID, toneSettingKey, value)
+}
+
 // toneResolver returns a memoized, lazy tone resolver for a guild. It performs
 // at most one database read, and only when a prompt is actually built, so
 // commands that never generate text (e.g. /ping) do no tone lookup. The building
@@ -116,7 +129,7 @@ func (manager *Manager) handleTone(ctx context.Context, transaction *sentry.Span
 		return
 	}
 
-	if err := db.SetGuildSetting(interaction.GuildID, toneSettingKey, tone); err != nil {
+	if err := manager.writeTone(interaction.GuildID, tone); err != nil {
 		log.Errorf("failed to save guild tone: %v", err)
 		manager.SendRequest(interaction, "Couldn't save the tone. Try again.", true)
 		return
