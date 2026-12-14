@@ -77,7 +77,7 @@ func TestApplyGuildVolume(t *testing.T) {
 		}
 	})
 
-	t.Run("read error keeps default and is reported", func(t *testing.T) {
+	t.Run("read error mutes until reload succeeds", func(t *testing.T) {
 		closed := withMemoryDB(t)
 		if err := closed.Close(); err != nil {
 			t.Fatal(err)
@@ -85,8 +85,8 @@ func TestApplyGuildVolume(t *testing.T) {
 		p := &GuildPlayer{Player: &audio.Player{}}
 		p.Player.SetVolume(100)
 		applyGuildVolume(p, closed, "g") // must not panic on a read error
-		if got := p.Player.GetVolume(); got != 100 {
-			t.Fatalf("volume = %d, want 100 (default kept on read error)", got)
+		if got := p.Player.GetVolume(); got != 0 {
+			t.Fatalf("volume = %d, want 0 (safe mute until the read succeeds)", got)
 		}
 	})
 
@@ -94,4 +94,41 @@ func TestApplyGuildVolume(t *testing.T) {
 		applyGuildVolume(nil, db, "g")
 		applyGuildVolume(&GuildPlayer{Player: &audio.Player{}}, nil, "g")
 	})
+}
+
+// TestRetryApplyGuildVolumeRespectsNewerCommand reproduces the late-reload race:
+// a read that fails, a newer /volume command committing 80, then the reload
+// reading 0 must not overwrite the newer command.
+func TestRetryApplyGuildVolumeRespectsNewerCommand(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("g", "volume", "0"); err != nil {
+		t.Fatal(err)
+	}
+	p := &GuildPlayer{Player: &audio.Player{}}
+	p.Player.SetVolume(80) // a newer /volume already applied 80
+
+	release, _ := LockGuildVolume("g")
+	BumpGuildVolumeRevision("g")
+	release()
+
+	retryApplyGuildVolume(p, db, "g") // reads 0, but was superseded
+	if got := p.Player.GetVolume(); got != 80 {
+		t.Fatalf("volume = %d, want 80 (a late reload must not overwrite a newer command)", got)
+	}
+}
+
+// TestRetryApplyGuildVolumeAppliesWhenNotSuperseded asserts the reload applies
+// the stored value when no /volume command intervened.
+func TestRetryApplyGuildVolumeAppliesWhenNotSuperseded(t *testing.T) {
+	db := withMemoryDB(t)
+	if err := db.SetGuildSetting("g2", "volume", "0"); err != nil {
+		t.Fatal(err)
+	}
+	p := &GuildPlayer{Player: &audio.Player{}}
+	p.Player.SetVolume(100)
+
+	retryApplyGuildVolume(p, db, "g2")
+	if got := p.Player.GetVolume(); got != 0 {
+		t.Fatalf("volume = %d, want 0 (reload applied)", got)
+	}
 }

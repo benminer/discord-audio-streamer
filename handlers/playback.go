@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
@@ -26,15 +25,6 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"gopkg.in/hraban/opus.v2"
 )
-
-// volumeLocks serializes per-guild volume changes so a concurrent durable write
-// and live apply cannot leave the stored and live values out of sync.
-var volumeLocks sync.Map // guildID -> *sync.Mutex
-
-func guildVolumeLock(guildID string) *sync.Mutex {
-	lock, _ := volumeLocks.LoadOrStore(guildID, &sync.Mutex{})
-	return lock.(*sync.Mutex)
-}
 
 // handleVolume runs asynchronously (deferred interaction): a durable write can
 // block on SQLite contention past Discord's 3s response window, so the work
@@ -77,9 +67,8 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 		saveErr   error
 	)
 	func() {
-		lock := guildVolumeLock(interaction.GuildID)
-		lock.Lock()
-		defer lock.Unlock()
+		release, _ := controller.LockGuildVolume(interaction.GuildID)
+		defer release()
 
 		player = manager.getPlayer(interaction.GuildID)
 		if player == nil {
@@ -89,6 +78,8 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 		saveErr = manager.writeGuildVolumeFor(db, interaction.GuildID, volume)
 		if saveErr == nil {
 			player.Player.SetVolume(volume)
+			// Record the command so a late cold-load reload cannot overwrite it.
+			controller.BumpGuildVolumeRevision(interaction.GuildID)
 		}
 	}()
 

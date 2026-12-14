@@ -468,6 +468,33 @@ func (c *Controller) GetPlayer(guildID string) *GuildPlayer {
 	return session
 }
 
+// Guild volume coordination: the /volume command and the cold-load reload share
+// a per-guild lock and revision so a late reload cannot overwrite a newer
+// command, and the stored and live values stay ordered.
+var guildVolumeStates sync.Map // guildID -> *guildVolumeState
+
+type guildVolumeState struct {
+	mu       sync.Mutex
+	revision uint64
+}
+
+// LockGuildVolume locks the per-guild volume update section and returns a release
+// func plus the current revision. Call BumpGuildVolumeRevision under the lock
+// after a successful /volume so a late reload can detect it was superseded.
+func LockGuildVolume(guildID string) (func(), uint64) {
+	v, _ := guildVolumeStates.LoadOrStore(guildID, &guildVolumeState{})
+	s := v.(*guildVolumeState)
+	s.mu.Lock()
+	return s.mu.Unlock, s.revision
+}
+
+// BumpGuildVolumeRevision records a successful /volume; call while holding the
+// lock returned by LockGuildVolume.
+func BumpGuildVolumeRevision(guildID string) {
+	v, _ := guildVolumeStates.LoadOrStore(guildID, &guildVolumeState{})
+	v.(*guildVolumeState).revision++
+}
+
 // applyGuildVolume loads and applies a guild's persisted volume (including 0).
 // It is a no-op when the setting is absent or invalid, or when the player or
 // database is unavailable.
@@ -477,9 +504,10 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 	}
 	val, err := db.GetGuildSetting(guildID, "volume")
 	if err != nil {
-		// A read error must not silently fall back to the default (which would
-		// drop a saved mute); retry asynchronously until the read succeeds.
-		log.WithError(err).Warnf("applyGuildVolume: read failed for guild %s; retrying", guildID)
+		// Safe state: mute until the saved value can be read, then retry. Do not
+		// silently cache the default, which could be louder than a saved mute.
+		player.Player.SetVolume(0)
+		log.WithError(err).Warnf("applyGuildVolume: read failed for guild %s; muting until reload succeeds", guildID)
 		go retryApplyGuildVolume(player, db, guildID)
 		return
 	}
@@ -500,8 +528,9 @@ func applyGuildVolumeValue(player *GuildPlayer, val string) {
 }
 
 // retryApplyGuildVolume retries a failed volume read a bounded number of times
-// and applies the value once it succeeds, so a transient DB error does not leave
-// a saved mute cached at the default.
+// and applies the value once it succeeds, unless a newer /volume command
+// superseded the reload (the per-guild revision changed), so a late reload can
+// never overwrite a newer command.
 func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID string) {
 	for attempt := 0; attempt < 5; attempt++ {
 		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
@@ -509,10 +538,14 @@ func retryApplyGuildVolume(player *GuildPlayer, db *database.Database, guildID s
 		if err != nil {
 			continue
 		}
-		applyGuildVolumeValue(player, val)
+		release, revision := LockGuildVolume(guildID)
+		if revision == 0 { // no /volume command superseded the reload
+			applyGuildVolumeValue(player, val)
+		}
+		release()
 		return
 	}
-	log.Warnf("applyGuildVolume: giving up reading guild %s volume after retries; volume left at default", guildID)
+	log.Warnf("applyGuildVolume: giving up reading guild %s volume after retries; volume left muted", guildID)
 }
 
 // WaitForStreamURL blocks until the stream URL is ready or a 30-second timeout

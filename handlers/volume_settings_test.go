@@ -85,15 +85,13 @@ func TestNormalizeVolume(t *testing.T) {
 // concurrent holders, so the durable write and live apply for a guild cannot
 // interleave with another /volume.
 func TestGuildVolumeLockSerializes(t *testing.T) {
-	lock := guildVolumeLock("serialize-guild")
-	lock.Lock()
+	release, _ := controller.LockGuildVolume("serialize-guild")
 
 	acquired := make(chan struct{})
 	go func() {
-		l := guildVolumeLock("serialize-guild")
-		l.Lock()
+		rel, _ := controller.LockGuildVolume("serialize-guild")
 		close(acquired)
-		l.Unlock()
+		rel()
 	}()
 
 	select {
@@ -102,7 +100,7 @@ func TestGuildVolumeLockSerializes(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	lock.Unlock()
+	release()
 	select {
 	case <-acquired:
 	case <-time.After(2 * time.Second):
@@ -197,6 +195,10 @@ func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
 		followupSender: func(string, []byte) error { return nil },
 	}
 
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(block) }) }
+	defer release() // unconditional: never leave the dispatch worker blocked
+
 	done := make(chan Response, 1)
 	go func() {
 		done <- manager.HandleInteraction(&Interaction{
@@ -217,7 +219,7 @@ func TestHandleVolumeDefersBeforeSharedInit(t *testing.T) {
 		t.Fatal("HandleInteraction blocked before the deferred ack: shared init ran before /volume routing")
 	}
 
-	close(block)
+	release()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if v, _ := db.GetGuildSetting("g", "volume"); v == "40" {
