@@ -199,16 +199,31 @@ func TestApplyGuildVolumeInitialExpiryMutes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Force the initial publication to miss the budget.
+	// Shorten the budget and make the initial publication consume past it, so the
+	// retry's deadline can be checked for freshness against an expired initial one.
+	prevDeadline := volumeReloadDeadline
+	volumeReloadDeadline = 50 * time.Millisecond
+	t.Cleanup(func() { volumeReloadDeadline = prevDeadline })
+
 	prevVal := applyGuildVolumeValueFn
-	applyGuildVolumeValueFn = func(*GuildPlayer, string, uint64, time.Time, bool) bool { return false }
+	applyGuildVolumeValueFn = func(*GuildPlayer, string, uint64, time.Time, bool) bool {
+		time.Sleep(60 * time.Millisecond) // let the initial deadline lapse
+		return false
+	}
 	t.Cleanup(func() { applyGuildVolumeValueFn = prevVal })
 
-	// Capture the retry instead of running it, so the test is deterministic and
-	// leaves no background goroutine.
+	// Capture the retry (its inputs and deadline) instead of running it, so the
+	// test is deterministic and leaves no background goroutine.
+	type retryCall struct {
+		guildID  string
+		baseline uint64
+		deadline time.Time
+	}
+	var call retryCall
 	retried := make(chan struct{}, 1)
 	prevRetry := applyGuildVolumeRetry
-	applyGuildVolumeRetry = func(*GuildPlayer, *database.Database, string, uint64, time.Time) {
+	applyGuildVolumeRetry = func(_ *GuildPlayer, _ *database.Database, guildID string, baseline uint64, deadline time.Time) {
+		call = retryCall{guildID, baseline, deadline}
 		select {
 		case retried <- struct{}{}:
 		default:
@@ -230,6 +245,14 @@ func TestApplyGuildVolumeInitialExpiryMutes(t *testing.T) {
 	case <-retried:
 	case <-time.After(time.Second):
 		t.Fatal("initial publication expiry did not start a retry")
+	}
+	if call.guildID != "g" {
+		t.Fatalf("retry guildID = %q, want %q", call.guildID, "g")
+	}
+	// The retry must start a FRESH window (an expired-deadline mutant survives
+	// otherwise).
+	if !call.deadline.After(time.Now()) {
+		t.Fatalf("retry deadline %v is not in the future (fresh window)", call.deadline)
 	}
 }
 
@@ -259,6 +282,46 @@ func TestRetryApplyGuildVolumeRecoversSavedValue(t *testing.T) {
 				t.Fatalf("volume = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestParseGuildVolumeBoundaries covers the decode boundaries, including a long
+// leading-zero value.
+func TestParseGuildVolumeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"", 0, false},
+		{"0", 0, true},
+		{"150", 150, true},
+		{"151", 0, false},
+		{"-1", 0, false},
+		{"abc", 0, false},
+		{strings.Repeat("0", 30) + "65", 65, true},
+	} {
+		got, ok := parseGuildVolume(tc.in)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("parseGuildVolume(%q) = (%d,%v), want (%d,%v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestApplyGuildVolumeValueLockedUnderLockDeadline covers the under-lock recheck:
+// while the lock is held, nothing publishes and the call returns false once the
+// deadline passes.
+func TestApplyGuildVolumeValueLockedUnderLockDeadline(t *testing.T) {
+	p := &GuildPlayer{Player: &audio.Player{}}
+	p.Player.SetVolume(100)
+	release, baseline := p.LockGuildVolume()
+	defer release()
+
+	if applyGuildVolumeValueLocked(p, "65", baseline, time.Now().Add(20*time.Millisecond), false) {
+		t.Fatal("published while the lock was held")
+	}
+	if got := p.Player.GetVolume(); got != 100 {
+		t.Fatalf("volume = %d, want 100 (nothing published while the lock was held)", got)
 	}
 }
 
