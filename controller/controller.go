@@ -475,11 +475,21 @@ func applyGuildVolume(player *GuildPlayer, db *database.Database, guildID string
 	if player == nil || player.Player == nil || db == nil {
 		return
 	}
-	val, err := db.GetGuildSetting(guildID, "volume")
+	// Retry a transient read failure rather than silently caching the default,
+	// which would drop a saved mute (0) back to 100 for the session.
+	var (
+		val string
+		err error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		val, err = db.GetGuildSetting(guildID, "volume")
+		if err == nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+	}
 	if err != nil {
-		// Report explicitly rather than silently treating a read failure as an
-		// absent setting (which would drop a saved mute back to the default).
-		log.WithError(err).Warnf("applyGuildVolume: failed to read guild %s volume; keeping default", guildID)
+		log.WithError(err).Warnf("applyGuildVolume: failed to read guild %s volume after retries; keeping default", guildID)
 		return
 	}
 	if val == "" {

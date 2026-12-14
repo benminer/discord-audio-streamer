@@ -13,6 +13,7 @@ import (
 
 	"beatbot/audio"
 	"beatbot/config"
+	"beatbot/controller"
 	"beatbot/database"
 	"beatbot/deezer"
 	"beatbot/discord"
@@ -59,33 +60,55 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 	// persist the clamped value so a reload matches what was applied.
 	volume = normalizeVolume(volume)
 
-	db := manager.Controller.GetDB()
+	db := manager.getDB()
 	if db == nil {
 		manager.SendError(interaction, "Database is not available; the volume setting can't be saved.", true)
 		return
 	}
 
-	// Serialize per guild, and resolve the player before committing so a nil
-	// player cannot be dereferenced after the setting is already saved.
-	lock := guildVolumeLock(interaction.GuildID)
-	lock.Lock()
-	defer lock.Unlock()
+	// Resolve, persist, and apply under a per-guild lock so concurrent /volume
+	// commands cannot split the stored and live values. The lock is released
+	// before reply generation/delivery so a slow webhook cannot stall another
+	// same-guild change.
+	var (
+		player    *controller.GuildPlayer
+		playerNil bool
+		saveErr   error
+	)
+	func() {
+		lock := guildVolumeLock(interaction.GuildID)
+		lock.Lock()
+		defer lock.Unlock()
 
-	player := manager.Controller.GetPlayer(interaction.GuildID)
-	if player == nil {
+		player = manager.getPlayer(interaction.GuildID)
+		if player == nil {
+			playerNil = true
+			return
+		}
+		saveErr = manager.writeGuildVolumeFor(db, interaction.GuildID, volume)
+		if saveErr == nil {
+			player.Player.SetVolume(volume)
+		}
+	}()
+
+	if playerNil {
 		log.Errorf("player initialization failed for guild %s", interaction.GuildID)
 		sentryhelper.CaptureException(ctx, fmt.Errorf("GetPlayer returned nil for guild %s", interaction.GuildID))
 		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", true)
 		return
 	}
-
-	if err := setGuildVolume(db, interaction.GuildID, volume); err != nil {
-		log.Errorf("Error saving guild volume: %v", err)
-		sentryhelper.CaptureException(ctx, err)
+	if saveErr != nil {
+		log.Errorf("Error saving guild volume: %v", saveErr)
+		sentryhelper.CaptureException(ctx, saveErr)
 		manager.SendError(interaction, "Couldn't save the volume setting. Try again.", true)
 		return
 	}
-	player.Player.SetVolume(volume)
+
+	// Track the last text channel in the worker: the shared dispatch skips that
+	// for /volume to keep the acknowledgement ahead of any player/DB work.
+	if interaction.ChannelID != "" {
+		player.SetLastTextChannelID(interaction.ChannelID)
+	}
 
 	// Generate the DJ reply with a tight deadline (follow-up, so the 3s
 	// interaction window is already satisfied by the deferred acknowledgement).
@@ -94,6 +117,15 @@ func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Sp
 	djResponse := helpers.GenerateDJResponse(djCtx, "volume", volume)
 	hint := manager.Hints.ShowIfApplicable(interaction.GuildID)
 	manager.SendFollowup(ctx, interaction, "", djResponse+hint, false)
+}
+
+// writeGuildVolumeFor persists a guild's volume, using the writeGuildVolume test
+// seam when set and setGuildVolume otherwise.
+func (manager *Manager) writeGuildVolumeFor(db *database.Database, guildID string, volume int) error {
+	if manager.writeGuildVolume != nil {
+		return manager.writeGuildVolume(db, guildID, volume)
+	}
+	return setGuildVolume(db, guildID, volume)
 }
 
 // normalizeVolume clamps a volume to the supported 0..150 range, matching

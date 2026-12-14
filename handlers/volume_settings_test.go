@@ -3,13 +3,16 @@ package handlers
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
 
+	"beatbot/audio"
 	"beatbot/controller"
 	"beatbot/database"
 )
@@ -105,6 +108,96 @@ func TestGuildVolumeLockSerializes(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("guild volume lock was not acquired after release")
 	}
+}
+
+// TestVolumeConcurrentCommandsStayConsistent runs two real handleVolume calls
+// with a write barrier and asserts the stored and live volumes end equal (the
+// per-guild lock serializes resolve -> write -> apply).
+func TestVolumeConcurrentCommandsStayConsistent(t *testing.T) {
+	db := withMemoryDB(t)
+	player := &controller.GuildPlayer{Player: &audio.Player{}}
+	manager := &Manager{
+		dbLookup:       func() *database.Database { return db },
+		playerLookup:   func(string) *controller.GuildPlayer { return player },
+		followupSender: func(string, []byte) error { return nil },
+	}
+
+	firstEntered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int32
+	manager.writeGuildVolume = func(d *database.Database, guildID string, volume int) error {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			close(firstEntered)
+			<-release
+		}
+		return d.SetGuildSetting(guildID, "volume", strconv.Itoa(volume))
+	}
+
+	run := func(value string) {
+		span := sentry.StartTransaction(context.Background(), "test")
+		manager.handleVolume(context.Background(), span, &Interaction{
+			GuildID: "g",
+			Member:  MemberData{User: UserData{ID: "u", Username: "t"}},
+			Data:    InteractionData{Name: "volume", Options: []InteractionOption{{Name: "volume", Value: value}}},
+		})
+	}
+
+	done1 := make(chan struct{})
+	go func() { run("20"); close(done1) }()
+	<-firstEntered // first holds the lock, blocked inside its write
+
+	done2 := make(chan struct{})
+	go func() { run("80"); close(done2) }()
+	select {
+	case <-done2:
+		t.Fatal("the second /volume completed while the per-guild lock was held")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	<-done1
+	<-done2
+
+	stored, err := db.GetGuildSetting("g", "volume")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live := strconv.Itoa(player.Player.GetVolume()); stored != live {
+		t.Fatalf("stored volume %q != live volume %q", stored, live)
+	}
+}
+
+// TestHandleVolumeDefersBeforePlayerResolution asserts a guild-shaped /volume
+// interaction returns a deferred Type 5 acknowledgement and then persists in the
+// worker, using the db/player seams (no real controller).
+func TestHandleVolumeDefersBeforePlayerResolution(t *testing.T) {
+	db := withMemoryDB(t)
+	player := &controller.GuildPlayer{Player: &audio.Player{}}
+	manager := &Manager{
+		dbLookup:       func() *database.Database { return db },
+		playerLookup:   func(string) *controller.GuildPlayer { return player },
+		followupSender: func(string, []byte) error { return nil },
+	}
+
+	resp := manager.HandleInteraction(&Interaction{
+		Type:      2,
+		GuildID:   "g",
+		ChannelID: "c",
+		Member:    MemberData{User: UserData{ID: "u", Username: "t"}},
+		Data:      InteractionData{Name: "volume", Options: []InteractionOption{{Name: "volume", Value: "40"}}},
+	})
+	if resp.Type != 5 {
+		t.Fatalf("response type = %d, want 5 (deferred)", resp.Type)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, _ := db.GetGuildSetting("g", "volume"); v == "40" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the deferred worker did not persist the volume")
 }
 
 // TestHandleVolumeValidationAndDBUnavailable covers the preserved invalid-input
