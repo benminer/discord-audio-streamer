@@ -6,22 +6,37 @@ import "context"
 // carried into Gemini prompt construction.
 type toneContextKey struct{}
 
-// WithTone returns a context carrying the guild's free-text tone. An empty tone
-// returns the context unchanged, so callers can apply it unconditionally.
-func WithTone(ctx context.Context, tone string) context.Context {
-	if tone == "" || ctx == nil {
+// WithToneResolver returns a context carrying a lazy tone resolver. The resolver
+// is invoked only when a prompt is actually built, so commands that never
+// generate text perform no tone lookup at all (e.g. /ping). A nil resolver
+// returns the context unchanged.
+func WithToneResolver(ctx context.Context, resolve func() string) context.Context {
+	if resolve == nil || ctx == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, toneContextKey{}, tone)
+	return context.WithValue(ctx, toneContextKey{}, resolve)
 }
 
-// ToneFromContext returns the guild tone carried by ctx, or "" when none is set.
+// WithTone returns a context carrying a constant tone. An empty tone returns the
+// context unchanged, so callers can apply it unconditionally.
+func WithTone(ctx context.Context, tone string) context.Context {
+	if tone == "" {
+		return ctx
+	}
+	return WithToneResolver(ctx, func() string { return tone })
+}
+
+// ToneFromContext resolves the guild tone carried by ctx, or "" when none is
+// set. Resolution is lazy: it runs the resolver supplied by WithToneResolver.
 func ToneFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	tone, _ := ctx.Value(toneContextKey{}).(string)
-	return tone
+	resolve, ok := ctx.Value(toneContextKey{}).(func() string)
+	if !ok {
+		return ""
+	}
+	return resolve()
 }
 
 // PersonalityFor returns the shared personality prompt, extended with the guild

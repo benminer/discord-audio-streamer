@@ -143,6 +143,13 @@ func buildPrompt(ctx context.Context, instructions string) string {
 	return PersonalityFor(ToneFromContext(ctx)) + "\n\n" + instructions
 }
 
+// buildMachinePrompt prepends the shared personality WITHOUT any guild tone.
+// Use it for prompts whose output is machine-consumed (search queries, track
+// selection), where a styling tone must not change the result.
+func buildMachinePrompt(instructions string) string {
+	return PersonalityPrompt + "\n\n" + instructions
+}
+
 // GenerateRaw prepends the shared personality and generates a response for the given prompt.
 // Use this when you need Gemini generation from outside the gemini package.
 func GenerateRaw(ctx context.Context, prompt string) string {
@@ -250,7 +257,7 @@ func GenerateSongRecommendation(ctx context.Context, recentSongs []string) strin
 	// Build the song list
 	songList := strings.Join(recentSongs, "\n")
 
-	instructions := buildPrompt(ctx, fmt.Sprintf(`You are a music recommendation AI. Based on the following recently played songs, suggest ONE similar song that would fit well in this listening session.
+	instructions := buildMachinePrompt(fmt.Sprintf(`You are a music recommendation AI. Based on the following recently played songs, suggest ONE similar song that would fit well in this listening session.
 
 Recent songs played:
 %s
@@ -316,7 +323,7 @@ func GenerateThemedRecommendation(ctx context.Context, theme string, recentSongs
 		songList = strings.Join(recentSongs, "\n")
 	}
 
-	instructions := buildPrompt(ctx, fmt.Sprintf(`The listener wants: %s
+	instructions := buildMachinePrompt(fmt.Sprintf(`The listener wants: %s
 
 Their recent songs for context:
 %s
@@ -365,7 +372,7 @@ func GenerateRequestQueries(ctx context.Context, suggestion string, recentSongs 
 		songList = strings.Join(recentSongs, "\n")
 	}
 
-	instructions := buildPrompt(ctx, fmt.Sprintf(`The listener is requesting: %s
+	instructions := buildMachinePrompt(fmt.Sprintf(`The listener is requesting: %s
 
 Their recent songs for context:
 %s

@@ -189,6 +189,10 @@ type Manager struct {
 	// without constructing a real Controller (which opens a Discord session).
 	// Nil uses Controller.GetDB.
 	dbLookup func() *database.Database
+	// toneLookup resolves a guild's free-text tone. Tests override it to observe
+	// whether a command performs a tone lookup without touching a database. Nil
+	// uses the database-backed toneFor.
+	toneLookup func(guildID string) string
 	// blockVideoWrite writes a guild's never-play block. Tests override it to
 	// assert the admission lock is held at the actual write. Nil uses
 	// Database.BlockVideo.
@@ -336,9 +340,11 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		interaction.Member.User.ID,
 	)
 
-	// Carry the guild's free-text tone (if any) so Gemini-generated interaction
-	// replies reflect it. Empty when unset; one small lookup per interaction.
-	ctx = gemini.WithTone(ctx, manager.toneFor(interaction.GuildID))
+	// Carry the guild's free-text tone (if any) into prompt construction. The
+	// resolver is lazy: it is invoked only when a reply is actually generated,
+	// so commands that never generate text (e.g. /ping) do no tone lookup and
+	// cannot be delayed by database contention.
+	ctx = gemini.WithToneResolver(ctx, manager.toneResolver(interaction.GuildID))
 
 	// For sync responses (Type: 4), finish transaction when handler returns.
 	// For async responses (Type: 5), the goroutine will finish the transaction.

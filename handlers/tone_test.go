@@ -8,6 +8,7 @@ import (
 
 func TestHandleToneSetsReadsAndClears(t *testing.T) {
 	f := newTestFixture()
+	t.Cleanup(func() { _ = f.db.Close() })
 
 	// Set a tone.
 	set := &Interaction{Type: 2, GuildID: "guild-tone", Data: InteractionData{
@@ -45,6 +46,7 @@ func TestHandleToneSetsReadsAndClears(t *testing.T) {
 
 func TestHandleToneRejectsTooLong(t *testing.T) {
 	f := newTestFixture()
+	t.Cleanup(func() { _ = f.db.Close() })
 	long := strings.Repeat("x", maxToneRunes+1)
 
 	interaction := &Interaction{Type: 2, GuildID: "guild-tone-long", Data: InteractionData{
@@ -63,10 +65,46 @@ func TestHandleToneRejectsTooLong(t *testing.T) {
 
 func TestToneForUnsetAndUnknownGuild(t *testing.T) {
 	f := newTestFixture()
+	t.Cleanup(func() { _ = f.db.Close() })
 	if got := f.manager.toneFor("never-set"); got != "" {
 		t.Fatalf("toneFor(unset) = %q, want empty", got)
 	}
 	if got := f.manager.toneFor(""); got != "" {
 		t.Fatalf("toneFor(empty guild) = %q, want empty", got)
+	}
+}
+
+// TestPingDoesNotLookUpTone proves the tone resolver is lazy: a command that
+// never generates text performs no tone lookup, so database contention cannot
+// delay the acknowledgement.
+func TestPingDoesNotLookUpTone(t *testing.T) {
+	calls := 0
+	m := &Manager{
+		Hints:      NewHints(),
+		toneLookup: func(string) string { calls++; return "should-not-be-read" },
+	}
+
+	resp := m.HandleInteraction(&Interaction{Type: 2, Data: InteractionData{Name: "ping"}})
+	if resp.Type != 4 {
+		t.Fatalf("ping response type = %d, want 4", resp.Type)
+	}
+	if calls != 0 {
+		t.Fatalf("ping performed %d tone lookups, want 0", calls)
+	}
+}
+
+func TestToneResolverMemoizes(t *testing.T) {
+	calls := 0
+	m := &Manager{toneLookup: func(string) string { calls++; return "dry" }}
+
+	resolve := m.toneResolver("guild-memo")
+	if got := resolve(); got != "dry" {
+		t.Fatalf("resolve() = %q, want dry", got)
+	}
+	if got := resolve(); got != "dry" {
+		t.Fatalf("resolve() second = %q, want dry", got)
+	}
+	if calls != 1 {
+		t.Fatalf("toneLookup calls = %d, want 1 (memoized)", calls)
 	}
 }

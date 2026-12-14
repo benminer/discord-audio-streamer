@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPersonalityFor(t *testing.T) {
@@ -19,31 +20,59 @@ func TestPersonalityFor(t *testing.T) {
 	}
 }
 
-func TestToneContextRoundTrip(t *testing.T) {
-	if got := ToneFromContext(context.Background()); got != "" {
-		t.Fatalf("ToneFromContext(empty) = %q, want \"\"", got)
+func TestToneResolverIsLazyAndPropagates(t *testing.T) {
+	calls := 0
+	ctx := WithToneResolver(context.Background(), func() string {
+		calls++
+		return "warm"
+	})
+	if calls != 0 {
+		t.Fatalf("resolver ran before a prompt was built (calls=%d)", calls)
 	}
-	ctx := WithTone(context.Background(), "warm")
-	if got := ToneFromContext(ctx); got != "warm" {
-		t.Fatalf("ToneFromContext = %q, want \"warm\"", got)
+
+	// The tone must propagate through child contexts (e.g. the per-command
+	// timeout context) without being resolved until read.
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if got := ToneFromContext(child); got != "warm" {
+		t.Fatalf("ToneFromContext(child) = %q, want \"warm\"", got)
 	}
-	// An empty tone must not add a value (default behaviour preserved).
-	if WithTone(context.Background(), "") != context.Background() {
-		t.Fatal("WithTone with empty tone must return the same context")
+	if calls != 1 {
+		t.Fatalf("resolver calls = %d, want 1", calls)
 	}
 }
 
-func TestBuildPromptIncludesTone(t *testing.T) {
-	base := buildPrompt(context.Background(), "do the thing")
-	if !strings.HasPrefix(base, PersonalityPrompt) {
-		t.Fatalf("base prompt must start with the personality: %q", base)
+func TestToneContextDefaultIsEmpty(t *testing.T) {
+	if got := ToneFromContext(context.Background()); got != "" {
+		t.Fatalf("ToneFromContext(empty) = %q, want \"\"", got)
 	}
-	if strings.Contains(base, "Guild tone") {
-		t.Fatalf("base prompt must not mention a guild tone: %q", base)
+	// A nil resolver and an empty constant tone must not add a value.
+	if WithToneResolver(context.Background(), nil) != context.Background() {
+		t.Fatal("WithToneResolver(nil) must return the same context")
+	}
+	if WithTone(context.Background(), "") != context.Background() {
+		t.Fatal("WithTone(\"\") must return the same context")
+	}
+}
+
+func TestUserPromptIncludesToneButMachinePromptDoesNot(t *testing.T) {
+	ctx := WithTone(context.Background(), "dry")
+
+	user := buildPrompt(ctx, "do the thing")
+	if !strings.HasPrefix(user, PersonalityPrompt) {
+		t.Fatalf("user prompt must start with the personality: %q", user)
+	}
+	if !strings.Contains(user, "Guild tone for this server: dry") {
+		t.Fatalf("user prompt must include the tone: %q", user)
 	}
 
-	toned := buildPrompt(WithTone(context.Background(), "dry"), "do the thing")
-	if !strings.Contains(toned, "Guild tone for this server: dry") {
-		t.Fatalf("toned prompt = %q", toned)
+	// Machine-consumed prompts (search queries, track selection) must NOT carry
+	// the tone, so a styling preference cannot change what is selected.
+	machine := buildMachinePrompt("select a track")
+	if !strings.HasPrefix(machine, PersonalityPrompt) {
+		t.Fatalf("machine prompt must start with the personality: %q", machine)
+	}
+	if strings.Contains(machine, "Guild tone") {
+		t.Fatalf("machine prompt must not carry a tone: %q", machine)
 	}
 }
