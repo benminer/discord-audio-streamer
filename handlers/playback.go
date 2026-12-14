@@ -12,6 +12,8 @@ import (
 
 	"beatbot/audio"
 	"beatbot/config"
+	"beatbot/controller"
+	"beatbot/database"
 	"beatbot/deezer"
 	"beatbot/discord"
 	"beatbot/gemini"
@@ -24,33 +26,119 @@ import (
 	"gopkg.in/hraban/opus.v2"
 )
 
-func (manager *Manager) handleVolume(ctx context.Context, interaction *Interaction) Response {
-	player := manager.Controller.GetPlayer(interaction.GuildID)
+// handleVolume runs asynchronously (deferred interaction): a durable write can
+// block on SQLite contention past Discord's 3s response window, so the work
+// happens in the deferred worker and replies are sent as follow-ups. Per guild it
+// serializes resolve-player -> durable write -> live apply so the stored and live
+// volumes cannot diverge.
+func (manager *Manager) handleVolume(ctx context.Context, transaction *sentry.Span, interaction *Interaction) {
+	defer func() {
+		if err := recover(); err != nil {
+			sentryhelper.CaptureException(ctx, fmt.Errorf("panic in handleVolume: %v", err))
+			transaction.Status = sentry.SpanStatusInternalError
+		}
+		transaction.Finish()
+	}()
 
 	volume, err := strconv.Atoi(interaction.Data.Options[0].Value)
 	if err != nil {
-		return Response{
-			Type: 4,
-			Data: ResponseData{
-				Content: "Invalid volume",
-			},
-		}
+		// Preserve the existing invalid-input reply.
+		// Public: the deferred /volume ack is public, so follow-ups are public.
+		manager.SendError(interaction, "Invalid volume", false)
+		return
+	}
+	// Preserve the existing 0..150 range behavior (audio.SetVolume clamps);
+	// persist the clamped value so a reload matches what was applied.
+	volume = normalizeVolume(volume)
+
+	db := manager.getDB()
+	if db == nil {
+		manager.SendError(interaction, "Database is not available; the volume setting can't be saved.", false)
+		return
 	}
 
-	player.Player.SetVolume(volume)
+	// Resolve, persist, and apply under a per-guild lock so concurrent /volume
+	// commands cannot split the stored and live values. The lock is released
+	// before reply generation/delivery so a slow webhook cannot stall another
+	// same-guild change.
+	var (
+		player    *controller.GuildPlayer
+		playerNil bool
+		saveErr   error
+	)
+	func() {
+		// Resolve the player before taking its volume lock so a cold GetPlayer
+		// (which may run the reload) cannot invert the lock order.
+		player = manager.getPlayer(interaction.GuildID)
+		if player == nil {
+			playerNil = true
+			return
+		}
+		release, _ := player.LockGuildVolume()
+		defer release()
 
-	// Generate DJ response with a tight deadline so we never blow Discord's 3s interaction limit
+		saveErr = manager.writeGuildVolumeFor(db, interaction.GuildID, volume)
+		if saveErr == nil {
+			player.Player.SetVolume(volume)
+			// Record the command so a late cold-load reload cannot overwrite it.
+			player.BumpVolumeRevision()
+		}
+	}()
+
+	if playerNil {
+		log.Errorf("player initialization failed for guild %s", interaction.GuildID)
+		sentryhelper.CaptureException(ctx, fmt.Errorf("GetPlayer returned nil for guild %s", interaction.GuildID))
+		manager.SendError(interaction, "Couldn't prepare the player right now. Please try again.", false)
+		return
+	}
+	if saveErr != nil {
+		log.Errorf("Error saving guild volume: %v", saveErr)
+		sentryhelper.CaptureException(ctx, saveErr)
+		manager.SendError(interaction, "Couldn't save the volume setting. Try again.", false)
+		return
+	}
+
+	// Track the last text channel in the worker: the shared dispatch skips that
+	// for /volume to keep the acknowledgement ahead of any player/DB work.
+	if interaction.ChannelID != "" {
+		player.SetLastTextChannelID(interaction.ChannelID)
+	}
+
+	// Generate the DJ reply with a tight deadline (follow-up, so the 3s
+	// interaction window is already satisfied by the deferred acknowledgement).
 	djCtx, djCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer djCancel()
 	djResponse := helpers.GenerateDJResponse(djCtx, "volume", volume)
 	hint := manager.Hints.ShowIfApplicable(interaction.GuildID)
+	manager.SendFollowup(ctx, interaction, "", djResponse+hint, false)
+}
 
-	return Response{
-		Type: 4,
-		Data: ResponseData{
-			Content: djResponse + hint,
-		},
+// writeGuildVolumeFor persists a guild's volume, using the writeGuildVolume test
+// seam when set and setGuildVolume otherwise.
+func (manager *Manager) writeGuildVolumeFor(db *database.Database, guildID string, volume int) error {
+	if manager.writeGuildVolume != nil {
+		return manager.writeGuildVolume(db, guildID, volume)
 	}
+	return setGuildVolume(db, guildID, volume)
+}
+
+// normalizeVolume clamps a volume to the supported 0..150 range, matching
+// audio.Player.SetVolume, so the applied and persisted values agree.
+func normalizeVolume(volume int) int {
+	if volume < 0 {
+		return 0
+	}
+	if volume > 150 {
+		return 150
+	}
+	return volume
+}
+
+// setGuildVolume persists a guild's volume (including zero) under the existing
+// key/value guild_settings table. It is synchronous so the caller can report a
+// persistence failure instead of claiming success.
+func setGuildVolume(db *database.Database, guildID string, volume int) error {
+	return db.SetGuildSetting(guildID, "volume", strconv.Itoa(volume))
 }
 
 // todo: need to assure the user is in the voice channel

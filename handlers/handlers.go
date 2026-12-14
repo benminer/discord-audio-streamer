@@ -196,6 +196,9 @@ type Manager struct {
 	// toneWriter persists a guild's tone. Tests override it to observe or
 	// serialize the deferred write. Nil uses the database.
 	toneWriter func(guildID, value string) error
+	// writeGuildVolume persists a guild's volume. Tests override it to add a
+	// deterministic write barrier; nil uses Database.SetGuildSetting.
+	writeGuildVolume func(db *database.Database, guildID string, volume int) error
 	// blockVideoWrite writes a guild's never-play block. Tests override it to
 	// assert the admission lock is held at the actual write. Nil uses
 	// Database.BlockVideo.
@@ -351,7 +354,7 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// return an empty deferred acknowledgement. Return a visible synchronous
 	// error instead; routes that need neither the database nor the player still
 	// run.
-	if manager.Controller != nil && manager.Controller.GetDB() == nil && interactionNeedsPersistence(interaction) {
+	if interactionNeedsPersistence(interaction) && manager.databaseUnavailable() {
 		return Response{Type: 4, Data: ResponseData{Content: "Database is not available.", Flags: 64}}
 	}
 
@@ -415,6 +418,17 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		})
 	})
 
+	// /volume is routed ahead of the shared player resolution: the durable write
+	// can block on SQLite contention, and initializing the guild player first
+	// (GetPlayer reads guild settings) would delay the deferred acknowledgement
+	// past Discord's 3s window. The worker resolves the player and tracks the
+	// channel itself.
+	if interaction.Data.Name == "volume" {
+		finishTransaction = false // goroutine will finish
+		go manager.handleVolume(ctx, transaction, interaction)
+		return Response{Type: 5}
+	}
+
 	// Always track the last text channel so we can send messages (e.g. radio
 	// announcements). Skip when persistence is unavailable: startup permits a nil
 	// database, and GetPlayer reads guild settings through it, so initializing
@@ -423,7 +437,7 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// for commands that do not use the player at all (/ping, /tone), so a cold
 	// guild interaction never pays the GetPlayer database cost.
 	if interaction.GuildID != "" && interaction.ChannelID != "" &&
-		interactionNeedsPlayer(interaction) && manager.getDB() != nil {
+		interactionNeedsPlayer(interaction) && !manager.databaseUnavailable() {
 		if player := manager.getPlayer(interaction.GuildID); player != nil {
 			player.SetLastTextChannelID(interaction.ChannelID)
 		}
@@ -450,8 +464,6 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		return manager.handleSkip(ctx, transaction, interaction)
 	case "pause", "stop":
 		return manager.handlePause(ctx, interaction)
-	case "volume":
-		return manager.handleVolume(ctx, interaction)
 	case "resume":
 		return manager.handleResume(ctx, interaction)
 	case "reset":
@@ -556,6 +568,19 @@ func (manager *Manager) getDB() *database.Database {
 		return nil
 	}
 	return manager.Controller.GetDB()
+}
+
+// databaseUnavailable reports whether persistence is unavailable, honoring the
+// dbLookup test seam. A nil controller (no persistence source configured) is
+// treated as available so dispatch is not gated, preserving prior behavior.
+func (manager *Manager) databaseUnavailable() bool {
+	if manager.dbLookup != nil {
+		return manager.dbLookup() == nil
+	}
+	if manager.Controller == nil {
+		return false
+	}
+	return manager.Controller.GetDB() == nil
 }
 
 func (manager *Manager) SendRequest(interaction *Interaction, content string, ephemeral bool) {
