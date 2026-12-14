@@ -189,6 +189,13 @@ type Manager struct {
 	// without constructing a real Controller (which opens a Discord session).
 	// Nil uses Controller.GetDB.
 	dbLookup func() *database.Database
+	// toneLookup resolves a guild's free-text tone. Tests override it to observe
+	// whether a command performs a tone lookup without touching a database. Nil
+	// uses the database-backed toneFor.
+	toneLookup func(guildID string) string
+	// toneWriter persists a guild's tone. Tests override it to observe or
+	// serialize the deferred write. Nil uses the database.
+	toneWriter func(guildID, value string) error
 	// blockVideoWrite writes a guild's never-play block. Tests override it to
 	// assert the admission lock is held at the actual write. Nil uses
 	// Database.BlockVideo.
@@ -267,6 +274,7 @@ var knownPersistentCommands = map[string]bool{
 	"leaderboard": true, "topsongs": true, "lyrics": true, "recommend": true,
 	"request": true, "neverplay": true, "favorite": true, "favorites": true,
 	"unfavorite": true, "announce": true, "voice-demo": true, "voices": true,
+	"tone": true,
 }
 
 // chartsPlayRequested reports whether /charts was invoked in play mode. It is the
@@ -311,6 +319,31 @@ func interactionNeedsPersistence(interaction *Interaction) bool {
 	}
 }
 
+// interactionNeedsPlayer reports whether the pre-dispatch last-text-channel
+// tracking (which initializes the guild player through the database) is needed
+// for this interaction. Commands that never touch the player skip it, so a cold
+// guild interaction (/ping, /tone) does not pay the GetPlayer database cost.
+func interactionNeedsPlayer(interaction *Interaction) bool {
+	if interaction.Type == 3 {
+		action, guildID, ok := discord.ParseButtonCustomID(interaction.Data.CustomID)
+		if !ok || guildID != interaction.GuildID {
+			return false
+		}
+		switch action {
+		case "playpause", "skip", "stop":
+			return true
+		default:
+			return false
+		}
+	}
+	switch interaction.Data.Name {
+	case "ping", "tone":
+		return false
+	default:
+		return true
+	}
+}
+
 func (manager *Manager) HandleInteraction(interaction *Interaction) (response Response) {
 	// Persistence is unavailable when the database failed to initialize
 	// (startup continues without persistence). Dispatching such an interaction
@@ -334,6 +367,12 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		interaction.GuildID,
 		interaction.Member.User.ID,
 	)
+
+	// Carry the guild's free-text tone (if any) into prompt construction. The
+	// resolver is lazy: it is invoked only when a reply is actually generated,
+	// so commands that never generate text (e.g. /ping) do no tone lookup and
+	// cannot be delayed by database contention.
+	ctx = gemini.WithToneResolver(ctx, manager.toneResolver(interaction.GuildID))
 
 	// For sync responses (Type: 4), finish transaction when handler returns.
 	// For async responses (Type: 5), the goroutine will finish the transaction.
@@ -380,10 +419,12 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// announcements). Skip when persistence is unavailable: startup permits a nil
 	// database, and GetPlayer reads guild settings through it, so initializing
 	// the player here would panic before routing. Database-dependent handlers
-	// return their own "Database is not available" response instead.
+	// return their own "Database is not available" response instead. Also skip
+	// for commands that do not use the player at all (/ping, /tone), so a cold
+	// guild interaction never pays the GetPlayer database cost.
 	if interaction.GuildID != "" && interaction.ChannelID != "" &&
-		manager.Controller != nil && manager.Controller.GetDB() != nil {
-		if player := manager.Controller.GetPlayer(interaction.GuildID); player != nil {
+		interactionNeedsPlayer(interaction) && manager.getDB() != nil {
+		if player := manager.getPlayer(interaction.GuildID); player != nil {
 			player.SetLastTextChannelID(interaction.ChannelID)
 		}
 	}
@@ -469,6 +510,10 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 		return Response{Type: 5}
 	case "voices":
 		return manager.handleVoices(interaction)
+	case "tone":
+		finishTransaction = false
+		go manager.handleTone(ctx, transaction, interaction)
+		return Response{Type: 5, Data: ResponseData{Flags: 64}}
 	case "charts":
 		finishTransaction = false
 		go manager.handleCharts(ctx, transaction, interaction)
@@ -497,12 +542,18 @@ func (manager *Manager) getPlayer(guildID string) *controller.GuildPlayer {
 	if manager.playerLookup != nil {
 		return manager.playerLookup(guildID)
 	}
+	if manager.Controller == nil {
+		return nil
+	}
 	return manager.Controller.GetPlayer(guildID)
 }
 
 func (manager *Manager) getDB() *database.Database {
 	if manager.dbLookup != nil {
 		return manager.dbLookup()
+	}
+	if manager.Controller == nil {
+		return nil
 	}
 	return manager.Controller.GetDB()
 }

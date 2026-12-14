@@ -137,8 +137,16 @@ func generateResponse(ctx context.Context, prompt string) string {
 	return response
 }
 
-// buildPrompt prepends the shared beatbot personality to task-specific instructions.
-func buildPrompt(instructions string) string {
+// buildPrompt prepends the shared beatbot personality — extended with the
+// guild tone carried by ctx, if any — to task-specific instructions.
+func buildPrompt(ctx context.Context, instructions string) string {
+	return PersonalityFor(ToneFromContext(ctx)) + "\n\n" + instructions
+}
+
+// buildMachinePrompt prepends the shared personality WITHOUT any guild tone.
+// Use it for prompts whose output is machine-consumed (search queries, track
+// selection), where a styling tone must not change the result.
+func buildMachinePrompt(instructions string) string {
 	return PersonalityPrompt + "\n\n" + instructions
 }
 
@@ -148,7 +156,17 @@ func GenerateRaw(ctx context.Context, prompt string) string {
 	if !config.Config.Gemini.Enabled {
 		return ""
 	}
-	return generateResponse(ctx, buildPrompt(prompt))
+	return generateResponse(ctx, buildPrompt(ctx, prompt))
+}
+
+// GenerateRawWithoutTone is GenerateRaw without the guild tone. Use it for
+// prompts whose output is not a user-facing interaction reply — for example the
+// voice-demo script, which is spoken through TTS rather than shown as text.
+func GenerateRawWithoutTone(ctx context.Context, prompt string) string {
+	if !config.Config.Gemini.Enabled {
+		return ""
+	}
+	return generateResponse(ctx, buildMachinePrompt(prompt))
 }
 
 func GenerateResponse(ctx context.Context, prompt string) string {
@@ -156,7 +174,7 @@ func GenerateResponse(ctx context.Context, prompt string) string {
 		return ""
 	}
 
-	instructions := buildPrompt(prompt)
+	instructions := buildPrompt(ctx, prompt)
 
 	return generateResponse(ctx, instructions)
 }
@@ -166,7 +184,7 @@ func GenerateHelpfulResponse(ctx context.Context, prompt string) string {
 		return ""
 	}
 
-	instructions := buildPrompt(fmt.Sprintf(`You are responding to a user's help request. Be helpful and informative but keep your signature personality.
+	instructions := buildPrompt(ctx, fmt.Sprintf(`You are responding to a user's help request. Be helpful and informative but keep your signature personality.
 All responses are rendered in Discord markdown, so use proper formatting.
 Keep it concise—a few sentences max.
 
@@ -220,7 +238,7 @@ func GenerateAgeRestrictedResponse(ctx context.Context, directRequest bool) stri
 		instructions = `A user requested a song and YouTube blocked it because it's "restricted". Tell them in one sentence and suggest they try something else.`
 	}
 
-	response := generateResponse(ctx, buildPrompt(instructions))
+	response := generateResponse(ctx, buildPrompt(ctx, instructions))
 	if response == "" {
 		return fallback
 	}
@@ -249,7 +267,7 @@ func GenerateSongRecommendation(ctx context.Context, recentSongs []string) strin
 	// Build the song list
 	songList := strings.Join(recentSongs, "\n")
 
-	instructions := buildPrompt(fmt.Sprintf(`You are a music recommendation AI. Based on the following recently played songs, suggest ONE similar song that would fit well in this listening session.
+	instructions := buildMachinePrompt(fmt.Sprintf(`You are a music recommendation AI. Based on the following recently played songs, suggest ONE similar song that would fit well in this listening session.
 
 Recent songs played:
 %s
@@ -315,7 +333,7 @@ func GenerateThemedRecommendation(ctx context.Context, theme string, recentSongs
 		songList = strings.Join(recentSongs, "\n")
 	}
 
-	instructions := buildPrompt(fmt.Sprintf(`The listener wants: %s
+	instructions := buildMachinePrompt(fmt.Sprintf(`The listener wants: %s
 
 Their recent songs for context:
 %s
@@ -364,7 +382,7 @@ func GenerateRequestQueries(ctx context.Context, suggestion string, recentSongs 
 		songList = strings.Join(recentSongs, "\n")
 	}
 
-	instructions := buildPrompt(fmt.Sprintf(`The listener is requesting: %s
+	instructions := buildMachinePrompt(fmt.Sprintf(`The listener is requesting: %s
 
 Their recent songs for context:
 %s
@@ -456,7 +474,7 @@ func GenerateNowPlayingCommentary(ctx context.Context, currentSong, channelName 
 		artistLine = fmt.Sprintf("Artist: %s (verified)", songCtx.ArtistName)
 	}
 
-	instructions := buildPrompt(fmt.Sprintf(`Current song playing: **%s**
+	instructions := buildPrompt(ctx, fmt.Sprintf(`Current song playing: **%s**
 %s
 
 %s
