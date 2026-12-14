@@ -556,7 +556,7 @@ func (manager *Manager) handleVoiceDemo(ctx context.Context, transaction *sentry
 	}
 
 	// Generate a short demo script via Gemini
-	script := gemini.GenerateRaw(ctx, "Say something cool and brief as a radio DJ in one sentence. No markdown.")
+	script := gemini.GenerateRawWithoutTone(ctx, "Say something cool and brief as a radio DJ in one sentence. No markdown.")
 	if script == "" {
 		script = "Testing, testing. Your DJ is live and ready to drop some beats."
 	}

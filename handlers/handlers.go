@@ -316,6 +316,31 @@ func interactionNeedsPersistence(interaction *Interaction) bool {
 	}
 }
 
+// interactionNeedsPlayer reports whether the pre-dispatch last-text-channel
+// tracking (which initializes the guild player through the database) is needed
+// for this interaction. Commands that never touch the player skip it, so a cold
+// guild interaction (/ping, /tone) does not pay the GetPlayer database cost.
+func interactionNeedsPlayer(interaction *Interaction) bool {
+	if interaction.Type == 3 {
+		action, guildID, ok := discord.ParseButtonCustomID(interaction.Data.CustomID)
+		if !ok || guildID != interaction.GuildID {
+			return false
+		}
+		switch action {
+		case "playpause", "skip", "stop":
+			return true
+		default:
+			return false
+		}
+	}
+	switch interaction.Data.Name {
+	case "ping", "tone":
+		return false
+	default:
+		return true
+	}
+}
+
 func (manager *Manager) HandleInteraction(interaction *Interaction) (response Response) {
 	// Persistence is unavailable when the database failed to initialize
 	// (startup continues without persistence). Dispatching such an interaction
@@ -391,8 +416,11 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	// announcements). Skip when persistence is unavailable: startup permits a nil
 	// database, and GetPlayer reads guild settings through it, so initializing
 	// the player here would panic before routing. Database-dependent handlers
-	// return their own "Database is not available" response instead.
+	// return their own "Database is not available" response instead. Also skip
+	// for commands that do not use the player at all (/ping, /tone), so a cold
+	// guild interaction never pays the GetPlayer database cost.
 	if interaction.GuildID != "" && interaction.ChannelID != "" &&
+		interactionNeedsPlayer(interaction) &&
 		manager.Controller != nil && manager.Controller.GetDB() != nil {
 		if player := manager.Controller.GetPlayer(interaction.GuildID); player != nil {
 			player.SetLastTextChannelID(interaction.ChannelID)
@@ -481,7 +509,9 @@ func (manager *Manager) HandleInteraction(interaction *Interaction) (response Re
 	case "voices":
 		return manager.handleVoices(interaction)
 	case "tone":
-		return manager.handleTone(ctx, interaction)
+		finishTransaction = false
+		go manager.handleTone(ctx, transaction, interaction)
+		return Response{Type: 5, Data: ResponseData{Flags: 64}}
 	case "charts":
 		finishTransaction = false
 		go manager.handleCharts(ctx, transaction, interaction)

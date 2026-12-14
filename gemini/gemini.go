@@ -159,6 +159,16 @@ func GenerateRaw(ctx context.Context, prompt string) string {
 	return generateResponse(ctx, buildPrompt(ctx, prompt))
 }
 
+// GenerateRawWithoutTone is GenerateRaw without the guild tone. Use it for
+// prompts whose output is not a user-facing interaction reply — for example the
+// voice-demo script, which is spoken through TTS rather than shown as text.
+func GenerateRawWithoutTone(ctx context.Context, prompt string) string {
+	if !config.Config.Gemini.Enabled {
+		return ""
+	}
+	return generateResponse(ctx, buildMachinePrompt(prompt))
+}
+
 func GenerateResponse(ctx context.Context, prompt string) string {
 	if !config.Config.Gemini.Enabled {
 		return ""

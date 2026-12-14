@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
+	sentry "github.com/getsentry/sentry-go"
 	log "github.com/sirupsen/logrus"
+
+	"beatbot/sentryhelper"
 )
 
 // toneSettingKey is the guild_settings key holding a guild's free-text tone.
@@ -17,20 +19,17 @@ const toneSettingKey = "tone"
 // maxToneRunes bounds the stored tone so a prompt cannot be flooded.
 const maxToneRunes = 200
 
-// toneDBDeadline bounds a single /tone database read or write so the command
-// cannot exceed Discord's interaction deadline under SQLite contention. The
-// underlying call may still be in flight when the deadline elapses.
-const toneDBDeadline = 1500 * time.Millisecond
-
 // toneFor reads a guild's configured tone, or "" when unset or the database is
 // unavailable. It never panics on a missing database.
 func (manager *Manager) toneFor(guildID string) string {
-	tone, _ := manager.readTone(guildID)
+	tone, _ := manager.readTone(context.Background(), guildID)
 	return tone
 }
 
-// readTone reads the guild tone, distinguishing a read error from absence.
-func (manager *Manager) readTone(guildID string) (string, error) {
+// readTone reads the guild tone with ctx, distinguishing a read error from
+// absence. A canceled or expired ctx returns the context error rather than
+// blocking, so a contended SQLite read cannot stall the caller past its deadline.
+func (manager *Manager) readTone(ctx context.Context, guildID string) (string, error) {
 	if guildID == "" {
 		return "", nil
 	}
@@ -38,7 +37,7 @@ func (manager *Manager) readTone(guildID string) (string, error) {
 	if db == nil {
 		return "", nil
 	}
-	tone, err := db.GetGuildSetting(guildID, toneSettingKey)
+	tone, err := db.GetGuildSettingContext(ctx, guildID, toneSettingKey)
 	if err != nil {
 		return "", err
 	}
@@ -47,17 +46,18 @@ func (manager *Manager) readTone(guildID string) (string, error) {
 
 // toneResolver returns a memoized, lazy tone resolver for a guild. It performs
 // at most one database read, and only when a prompt is actually built, so
-// commands that never generate text (e.g. /ping) do no tone lookup.
-func (manager *Manager) toneResolver(guildID string) func() string {
+// commands that never generate text (e.g. /ping) do no tone lookup. The building
+// context is used for the read, so the lookup honors that context's deadline.
+func (manager *Manager) toneResolver(guildID string) func(context.Context) string {
 	var once sync.Once
 	var tone string
-	return func() string {
+	return func(ctx context.Context) string {
 		once.Do(func() {
 			if manager.toneLookup != nil {
 				tone = manager.toneLookup(guildID)
 				return
 			}
-			tone, _ = manager.readTone(guildID)
+			tone, _ = manager.readTone(ctx, guildID)
 		})
 		return tone
 	}
@@ -67,12 +67,23 @@ func (manager *Manager) toneResolver(guildID string) func() string {
 // Gemini-generated interaction replies. It is separate from /announce (which
 // controls the spoken TTS voice) and only affects the AI reply text.
 //
-// Any member who can invoke /tone may change it, matching the original #3
-// behaviour; there is no admin gate.
-func (manager *Manager) handleTone(ctx context.Context, interaction *Interaction) Response {
+// It runs as a deferred worker: the acknowledgement has already been sent, so a
+// contended SQLite call cannot delay Discord's response, and the confirmed
+// result is delivered as a follow-up. Any member who can invoke /tone may change
+// it, matching the original #3 behaviour; there is no admin gate.
+func (manager *Manager) handleTone(ctx context.Context, transaction *sentry.Span, interaction *Interaction) {
+	defer func() {
+		if err := recover(); err != nil {
+			sentryhelper.CaptureException(ctx, fmt.Errorf("panic in handleTone: %v", err))
+			transaction.Status = sentry.SpanStatusInternalError
+		}
+		transaction.Finish()
+	}()
+
 	db := manager.getDB()
 	if db == nil {
-		return ephemeralReply("Database is not available.")
+		manager.SendRequest(interaction, "Database is not available.", true)
+		return
 	}
 
 	raw := ""
@@ -86,73 +97,33 @@ func (manager *Manager) handleTone(ctx context.Context, interaction *Interaction
 	}
 
 	if !provided {
-		tone, err, ok := manager.readToneBounded(interaction.GuildID)
-		if !ok {
-			return ephemeralReply("The database is busy right now. Try again in a moment.")
-		}
+		tone, err := manager.readTone(ctx, interaction.GuildID)
 		if err != nil {
-			return ephemeralReply("Couldn't read the tone right now.")
+			manager.SendRequest(interaction, "Couldn't read the tone right now.", true)
+			return
 		}
 		if tone == "" {
-			return ephemeralReply("No tone set. Use /tone tone:<text> to set one.")
+			manager.SendRequest(interaction, "No tone set. Use /tone tone:<text> to set one.", true)
+			return
 		}
-		return ephemeralReply("Current tone: " + tone)
+		manager.SendRequest(interaction, "Current tone: "+tone, true)
+		return
 	}
 
 	tone := strings.TrimSpace(raw)
 	if len([]rune(tone)) > maxToneRunes {
-		return ephemeralReply(fmt.Sprintf("Tone is too long (%d characters max).", maxToneRunes))
+		manager.SendRequest(interaction, fmt.Sprintf("Tone is too long (%d characters max).", maxToneRunes), true)
+		return
 	}
 
-	err, ok := manager.writeToneBounded(interaction.GuildID, tone)
-	if !ok {
-		return ephemeralReply("The database is busy right now. Try again in a moment.")
-	}
-	if err != nil {
+	if err := db.SetGuildSetting(interaction.GuildID, toneSettingKey, tone); err != nil {
 		log.Errorf("failed to save guild tone: %v", err)
-		return ephemeralReply("Couldn't save the tone. Try again.")
+		manager.SendRequest(interaction, "Couldn't save the tone. Try again.", true)
+		return
 	}
 	if tone == "" {
-		return ephemeralReply("Tone cleared. Replies use the default personality.")
+		manager.SendRequest(interaction, "Tone cleared. Replies use the default personality.", true)
+		return
 	}
-	return ephemeralReply("Tone set: " + tone)
-}
-
-// readToneBounded runs readTone with a deadline. ok is false when the deadline
-// elapsed (the read is abandoned; the database may still be busy).
-func (manager *Manager) readToneBounded(guildID string) (tone string, err error, ok bool) {
-	type result struct {
-		tone string
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		t, e := manager.readTone(guildID)
-		ch <- result{t, e}
-	}()
-	select {
-	case r := <-ch:
-		return r.tone, r.err, true
-	case <-time.After(toneDBDeadline):
-		return "", nil, false
-	}
-}
-
-// writeToneBounded runs the write with a deadline. ok is false when the deadline
-// elapsed; the write may still complete in the background.
-func (manager *Manager) writeToneBounded(guildID, tone string) (err error, ok bool) {
-	db := manager.getDB()
-	if db == nil {
-		return nil, true
-	}
-	ch := make(chan error, 1)
-	go func() {
-		ch <- db.SetGuildSetting(guildID, toneSettingKey, tone)
-	}()
-	select {
-	case e := <-ch:
-		return e, true
-	case <-time.After(toneDBDeadline):
-		return nil, false
-	}
+	manager.SendRequest(interaction, "Tone set: "+tone, true)
 }

@@ -22,7 +22,7 @@ func TestPersonalityFor(t *testing.T) {
 
 func TestToneResolverIsLazyAndPropagates(t *testing.T) {
 	calls := 0
-	ctx := WithToneResolver(context.Background(), func() string {
+	ctx := WithToneResolver(context.Background(), func(context.Context) string {
 		calls++
 		return "warm"
 	})
