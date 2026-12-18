@@ -387,7 +387,7 @@ func GenerateRequestQueries(ctx context.Context, suggestion string, recentSongs 
 Their recent songs for context:
 %s
 
-Suggest 3-5 songs that match the request. Return each as a YouTube search query (e.g. "Artist - Song Title"), one per line. Don't repeat anything from the list. Don't number the lines.`, suggestion, songList))
+Suggest 3-5 songs that match the request. Return each as a YouTube search query (e.g. "Artist - Song Title"), one per line. Output only the queries, with no introduction, commentary, or numbering. Don't repeat anything from the list.`, suggestion, songList))
 
 	response := generateResponse(ctx, instructions)
 	if response == "" {
