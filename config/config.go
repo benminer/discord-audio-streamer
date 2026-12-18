@@ -184,7 +184,7 @@ func getAudioBitrate() int {
 func getGeminiModel() string {
 	model := os.Getenv("GEMINI_MODEL")
 	if model == "" {
-		return "gemini-2.5-flash"
+		return "gemini-3.5-flash-lite"
 	}
 	return model
 }
