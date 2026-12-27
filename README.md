@@ -64,7 +64,7 @@ A simple bot implementation for playing audio in Discord voice channels using [y
    # Optional - Gemini AI
    GEMINI_ENABLED=false
    GEMINI_API_KEY=your_gemini_api_key
-   GEMINI_MODEL=gemini-2.5-flash
+   GEMINI_MODEL=gemini-3.5-flash-lite
    GEMINI_TTS_MODEL=gemini-3.1-flash-tts-preview
 
    # Optional - Idle timeout (minutes before disconnecting from empty channel)
@@ -264,7 +264,7 @@ Enables two things: text responses and live DJ voice announcements between songs
 - Use `/voices` to see available DJ voices, `/voice-demo` to preview one in your current voice channel
 - Change the active voice with `/announce voice:<name>` — persisted per server
 - Set `GEMINI_TTS_MODEL` to override the TTS model (default: `gemini-3.1-flash-tts-preview`)
-- Set `GEMINI_MODEL` to override the text model (default: `gemini-2.5-flash`)
+- Set `GEMINI_MODEL` to override the text model (default: `gemini-3.5-flash-lite`)
 
 ## Development
 
